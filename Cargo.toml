@@ -1,0 +1,23 @@
+# The Agent panel that VectorAI, WordAI and EffectAI share (one copy, used from each app's workspace by path:
+# `adzim-agent = { path = "../../../adzim-agent" }`). It needs only egui and serde_json, so each workspace's own
+# egui (its [patch.crates-io]) is the one it builds with. The brain it starts is brain/kraf_otak.py, copied into each
+# app by its build scripts.
+[package]
+name = "adzim-agent"
+version = "1.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+egui = { version = "0.37", default-features = false }
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
