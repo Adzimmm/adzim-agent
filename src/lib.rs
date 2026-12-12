@@ -248,6 +248,7 @@ fn what(app: &str) -> &'static str {
         "SuaraKraf" => "audio",
         "WordAI" => "document",
         "EffectAI" => "composition",
+        "GridAI" => "sheet",
         _ => "document",
     }
 }
@@ -284,6 +285,12 @@ fn suggestions(app: &str) -> &'static [&'static str] {
             "Add a glow to the text",
             "Fade everything in",
             "Render it as MP4",
+        ],
+        "GridAI" => &[
+            "Make a monthly budget",
+            "Add a SUM total",
+            "Fill A1:A10 with 1 to 10",
+            "Make a chart",
         ],
         _ => &[],
     }

@@ -45,6 +45,10 @@ APPS = {
     # (EFFECTCRAFT_CONFIG_DIR from the launcher); ADZIM_DIR tells it the Agent panel lets it in
     "EffectAI": {"name": "EffectAI", "key": "effectcraft", "cli": "effectcraft-cli", "what": "composition", "token": "",
                  "args": lambda p: ["mcp"], "pass": ("EFFECTCRAFT_CONFIG_DIR", "ADZIM_DIR")},
+    # GridCraft's plain `mcp` finds the open window by the connection file in the app's settings folder
+    # (GRIDCRAFT_PROFILE_DIR from the launcher); ADZIM_DIR tells it the Agent panel lets it in
+    "GridAI": {"name": "GridAI", "key": "gridcraft", "cli": "gridcraft-cli", "what": "workbook", "token": "",
+               "args": lambda p: ["mcp"], "pass": ("GRIDCRAFT_PROFILE_DIR", "ADZIM_DIR")},
 }
 _raw = os.environ.get("ADZIM_APP", "FotoKraf")
 APP = next((k for k, v in APPS.items() if _raw in (k, v["name"])), _raw)   # the internal name
