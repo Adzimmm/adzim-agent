@@ -382,13 +382,24 @@ fn brain_script() -> Option<PathBuf> {
     resource("kraf_otak.py")
 }
 
-/// The brain's command: python3 from the PATH the launcher set (Homebrew's first) on the Mac; on Windows the app's
-/// own `tools\uv.exe` (Python 3.12, downloaded by uv the first time), or python from the PATH in a dev build.
+/// The folder with uv.exe, codex.exe and the other tools (Windows), for the app in `app`: its own `tools\` when it
+/// has one (its folder copied alone), else the one the suite's apps share, beside their folders. The launchers in each
+/// app's repo look in the same order.
+fn tools_dir(app: &std::path::Path) -> PathBuf {
+    let own = app.join("tools");
+    match app.parent() {
+        Some(suite) if !own.join("uv.exe").is_file() => suite.join("tools"),
+        _ => own,
+    }
+}
+
+/// The brain's command: python3 from the PATH the launcher set (Homebrew's first) on the Mac; on Windows
+/// `uv.exe` from [`tools_dir`] (Python 3.12, downloaded by uv the first time), or python from the PATH in a dev build.
 fn brain_command(script: &std::path::Path) -> std::process::Command {
     if cfg!(windows) {
         let uv = std::env::current_exe()
             .ok()
-            .and_then(|e| Some(e.parent()?.join("tools").join("uv.exe")))
+            .and_then(|e| Some(tools_dir(e.parent()?).join("uv.exe")))
             .filter(|u| u.is_file());
         if let Some(uv) = uv {
             let mut c = std::process::Command::new(uv);
@@ -2246,6 +2257,21 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn an_apps_own_tools_win_over_the_shared_ones() {
+        let suite = folder("tools");
+        let app = suite.join("App");
+        let _ = std::fs::create_dir_all(app.join("tools"));
+        assert_eq!(
+            tools_dir(&app),
+            suite.join("tools"),
+            "a tools folder without uv.exe is not one"
+        );
+        let _ = std::fs::write(app.join("tools").join("uv.exe"), "");
+        assert_eq!(tools_dir(&app), app.join("tools"));
+        let _ = std::fs::remove_dir_all(&suite);
     }
 
     #[test]
