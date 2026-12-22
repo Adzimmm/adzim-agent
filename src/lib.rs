@@ -36,8 +36,8 @@ const MAX_FILES: usize = 10;
 /// Claude Code's model aliases and effort levels (Codex's come from the brain's `models.json`).
 const CLAUDE_MODELS: [(&str, &str); 4] = [
     ("fable", "Fable 5.2"),
-    ("opus", "Opus 5.5"),
-    ("sonnet", "Sonnet 5.5"),
+    ("opus", "Opus 5.6"),
+    ("sonnet", "Sonnet 5.6"),
     ("haiku", "Haiku 5.5"),
 ];
 const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
