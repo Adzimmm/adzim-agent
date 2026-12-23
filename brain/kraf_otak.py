@@ -6,13 +6,17 @@ editor's messages from files in ADZIM_DIR, asks the brain picked in the panel ("
 Codex CLI, both with the editor's own logins, no API keys) and writes the chat back:
 
   ADZIM_DIR/inbox/<id>.json   the panel's messages {"id", "text", "files", "t"}; taken and deleted here
-  ADZIM_DIR/state.json        {"lines": [{"who", "text", "id"?}], "busy", "status"}; written here only
+  ADZIM_DIR/state.json        {"lines": [{"who", "text", "id"?}], "busy", "status", "outcome"?}; written here only;
+                              outcome = how the last answer ended (agent_jobs.Outcomes), written with its busy: false
   ADZIM_DIR/settings.json     {"brain"}; written by the panel
   ADZIM_DIR/stop, clear       present once: stop the answer being made / start a new conversation
   ADZIM_DIR/sessions.json     the brains' sessions, so a conversation goes on after a restart
   ADZIM_DIR/unfinished.json   a job cut off (Stop, the time limit, the app closing): "continue" goes on with it
 
-Both brains get the app's guide (<APP>.md beside this file, as CLAUDE.md / AGENTS.md in their work folder) and one
+agent_boot.py starts it, from the app's own folder or from the copy the apps share; the app's files (its guide, its CLI)
+are in AGENT_APP_DIR.
+
+Both brains get the app's guide (<APP>.md there, as CLAUDE.md / AGENTS.md in their work folder) and one
 tool: the app's own MCP server (its CLI bridged to the control channel the launcher opened: ADZIM_CTL_PORT, and the
 token in the app's environment, which this program inherits)."""
 import json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
@@ -56,7 +60,7 @@ _raw = os.environ.get("ADZIM_APP", "FotoKraf")
 APP = next((k for k, v in APPS.items() if _raw in (k, v["name"])), _raw)   # the internal name
 NAME = APPS[APP]["name"]                                                  # the name the editor sees
 DIR = Path(os.environ.get("ADZIM_DIR") or Path.home() / "Library/Application Support" / APP / "adzim")
-HERE = Path(__file__).resolve().parent
+HERE = Path(os.environ.get("AGENT_APP_DIR") or Path(__file__).resolve().parent)   # the app's `adzim` folder, not this file's
 MACOS = HERE.parent.parent / "MacOS"
 WIN = os.name == "nt"
 BRAINS = ("claude", "chatgpt")
@@ -72,7 +76,7 @@ LABEL = {"claude": "Claude", "chatgpt": "ChatGPT"}
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}   # CREATE_NO_WINDOW: no console flashing up
 
 A = APPS[APP]
-# the app's CLI: beside the app in Contents/MacOS, or (Windows) <app>\adzim\<cli>.exe beside this file
+# the app's CLI: beside the app in Contents/MacOS, or (Windows) <app>\adzim\<cli>.exe
 CLI = os.environ.get("ADZIM_CLI") or str(HERE / f"{A['cli']}.exe" if WIN else MACOS / A["cli"])
 
 
@@ -92,19 +96,20 @@ def read_json(path, default):
 def write_json(path, value):
     tmp = Path(str(path) + ".tmp")
     tmp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    jobs.put(tmp, path)
 
 
 class Chat:
     def __init__(self):
         st = read_json(DIR / "state.json", {})
         self.lines = st.get("lines") or []
-        self.busy, self.status = False, ""
+        self.busy, self.status, self.outcome = False, "", None
         self.save()
 
     def save(self):
         self.lines = self.lines[-MAX_LINES:]
-        write_json(DIR / "state.json", {"lines": self.lines, "busy": self.busy, "status": self.status})
+        write_json(DIR / "state.json", {"lines": self.lines, "busy": self.busy, "status": self.status,
+                                        **({"outcome": self.outcome} if self.outcome else {})})
 
     def add(self, who, text, mid=None, files=None):
         line = {"who": who, "text": text}
@@ -113,7 +118,8 @@ class Chat:
         self.lines.append(line)
         self.save()
 
-    def set(self, busy=None, status=None):
+    def set(self, busy=None, status=None, outcome=None):
+        if outcome is not None: self.outcome = outcome
         if busy is not None: self.busy = busy
         if status is not None: self.status = status
         self.save()
@@ -122,6 +128,7 @@ class Chat:
 CHAT = None
 CURRENT = {"proc": None, "job": None}
 UNFINISHED = jobs.Unfinished(DIR)
+OUTCOMES = jobs.Outcomes(DIR, PPID)
 
 
 # ---------------------------------------------------------------- the status board in the menu bar, as Ai.man's
@@ -501,12 +508,13 @@ def main():
         job = CURRENT.get("job")
         if job and not job.done:
             job.cut = "closed"; UNFINISHED.keep(job)
+        OUTCOMES.forget()
         write_json(DIR / "sessions.json", {}); CHAT.lines = []; CHAT.set(busy=False, status="")
         log("the app quit: the chat is cleared"); os._exit(0)
     signal.signal(signal.SIGTERM, quit_now)
     threading.Thread(target=write_catalog, daemon=True).start()
     LOGINS.start()
-    CHAT.set(busy=False, status="")
+    CHAT.set(busy=False, status="", outcome=OUTCOMES.crashed())
     left = UNFINISHED.get()
     if left and left.get("reason") == "closed":   # the app closed during a job: say so, and how to go on
         CHAT.add("note", jobs.resume_note(left, NAME))
@@ -532,6 +540,8 @@ def main():
         if brain not in BRAINS: brain = DEFAULT_BRAIN
         pick = lambda key: (settings.get(key) or {}).get(brain, "") if isinstance(settings.get(key), dict) else ""
         model, effort = pick("model"), pick("effort")
+        t0, kind = time.time(), "failed"
+        OUTCOMES.begin()
         CHAT.set(busy=True, status=f"Thinking ({LABEL[brain]}{' · ' + model if model else ''})")
         prompt, images = prompt_for(msgs, brain, last_brain)
         asked = "\n\n".join((m.get("text") or "").strip() for m in msgs).strip()
@@ -566,7 +576,9 @@ def main():
             write_json(DIR / "sessions.json", sessions)
             UNFINISHED.drop()
             CHAT.add("adzim", text.strip() or "(no answer)")
+            kind = "question" if jobs.asks(text) else "done"
         except Cut as cut:
+            kind = jobs.outcome_of(cut.job.cut)
             rec = UNFINISHED.keep(cut.job)
             sessions["last"] = brain; last_brain = brain; write_json(DIR / "sessions.json", sessions)
             if cut.job.partial(): CHAT.add("adzim", cut.job.partial())
@@ -588,7 +600,7 @@ def main():
                 CHAT.add("note", f"{LABEL[brain]} stopped: {e}")
         finally:
             job.finish(); CURRENT["job"] = None
-        CHAT.set(busy=False, status="")
+        CHAT.set(busy=False, status="", outcome=OUTCOMES.end(kind, time.time() - t0))
     # the app quit: its chat goes with it (the launcher clears it again on the next start, after a crash)
     write_json(DIR / "sessions.json", {}); CHAT.lines = []; CHAT.set(busy=False, status="")
     log("the app closed; the chat is cleared and the brain ends")

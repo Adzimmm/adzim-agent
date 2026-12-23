@@ -1,7 +1,7 @@
 """The shared brain (kraf_otak.py) with Claude Code and Codex played by a fake: Stop and the time limit cut a long job
 off with its session and words kept (on Windows too, where a killed brain does not end with -9), and a job that
 finishes answers as before."""
-import os, sys, unittest
+import json, os, shutil, sys, tempfile, time, unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -62,6 +62,60 @@ class LongJobs(unittest.TestCase):
         os.environ["FAKE_FINISH"] = "1"
         self.brain.run_claude("make it", None, (), "", "", None)
         self.assertFalse((self.dir / "stop").exists())
+
+
+class Outcomes(unittest.TestCase):
+    """the whole brain, with the panel played by files: how each answer ended, in state.json"""
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="adzim-test-")); self.addCleanup(shutil.rmtree, self.dir, True)
+        (self.dir / "inbox").mkdir()
+        self.start()
+
+    def start(self):
+        p = self.p = h.start_main(BRAIN, self.dir, {"FAKE_FINISH": "", "FAKE_WORK_SECS": "120"})
+        self.addCleanup(lambda: (h_kill(p), p.wait()))
+
+    def state(self):
+        try: return json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError): return {}
+
+    def until(self, what):
+        end = time.time() + WAIT
+        while time.time() < end:
+            s = self.state()
+            if what(s): return s
+            time.sleep(0.05)
+        self.fail(f"it did not happen: {self.state()} " + (self.dir / "log.txt").read_text(errors="replace")[-800:])
+
+    def send(self, text):
+        f = self.dir / "inbox" / "1.tmp"; f.write_text(json.dumps({"id": "1", "text": text}), encoding="utf-8"); f.replace(f.with_suffix(".json"))
+
+    def answer(self, text, last=0):
+        self.send(text)
+        s = self.until(lambda s: (s.get("outcome") or {}).get("id", 0) > last)
+        self.assertFalse(s["busy"]); return s["outcome"]
+
+    def test_done_question_failed_signed_out_and_stopped(self):
+        last = 0
+        for brain in ("claude", "chatgpt"):
+            (self.dir / "settings.json").write_text(json.dumps({"brain": brain}))
+            for text, kind in (("[[say:Siap.]]", "done"), ("[[say:Siap.\n\nNak tajuk juga? 🙂]]", "question"), ("[[fail:the network is down]]", "failed"),
+                               ("[[fail:Please run /login]]", "failed")):
+                got = self.answer(text, last); self.assertEqual(got["kind"], kind, text); self.assertGreaterEqual(got["secs"], 0); last = got["id"]
+            self.send("work for long"); self.until(lambda s: "done" in s.get("status", ""))
+            (self.dir / "stop").write_text("1")
+            got = self.until(lambda s: s["outcome"]["id"] > last)["outcome"]; self.assertEqual(got["kind"], "stopped"); last = got["id"]
+            self.assertGreater(got["secs"], 0)
+
+    def test_a_brain_that_crashes_in_the_middle_tells_it_failed_when_it_is_back(self):
+        self.send("work for long"); self.until(lambda s: "done" in s.get("status", ""))
+        h_kill(self.p); self.p.wait(); self.start()
+        self.assertEqual(self.until(lambda s: s.get("outcome"))["outcome"]["kind"], "failed")
+
+
+def h_kill(p):
+    import agent_jobs
+    if p.poll() is None: agent_jobs.kill_tree(p)
 
 
 if __name__ == "__main__":

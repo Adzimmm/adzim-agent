@@ -6,10 +6,10 @@ from pathlib import Path
 FAKE = Path(__file__).resolve().parent / "fakes" / "fake_brain.py"
 
 
-def load(path, app="EffectAI"):
-    """the brain at `path` as a module, its ADZIM_DIR a new temporary folder, the fakes in place of claude and codex"""
-    folder = Path(tempfile.mkdtemp(prefix="adzim-test-"))
-    os.environ.update({"ADZIM_APP": app, "ADZIM_DIR": str(folder), "ADZIM_PPID": str(os.getpid()), "ADZIM_CLI": sys.executable})
+def load(path, app="EffectAI", folder=None, ppid=None):
+    """the brain at `path` as a module, its ADZIM_DIR a new temporary folder (or `folder`), the fakes in place of claude and codex"""
+    folder = Path(folder or tempfile.mkdtemp(prefix="adzim-test-"))
+    os.environ.update({"ADZIM_APP": app, "ADZIM_DIR": str(folder), "ADZIM_PPID": str(ppid or os.getpid()), "ADZIM_CLI": sys.executable})
     spec = importlib.util.spec_from_file_location(f"brain_{Path(path).stem}_{folder.name}", path)
     brain = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(brain)
@@ -36,6 +36,17 @@ def press_stop(folder, after):
     t.daemon = True
     t.start()
     return t
+
+
+def start_main(path, folder, env=None):
+    """a whole brain, its main() in a process of its own on `folder`, for the app that is this test"""
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import brain_harness as h\n"
+            "b, _ = h.load(sys.argv[2], folder=sys.argv[3], ppid=sys.argv[4])\n"
+            "b.LOGINS.start = lambda: None; b.LOGINS.check = b.LOGINS.refuse = lambda brain: None\nb.main()")
+    log = open(Path(folder) / "log.txt", "ab")
+    with log:
+        return subprocess.Popen([sys.executable, "-B", "-c", code, str(Path(__file__).resolve().parent), str(path), str(folder), str(os.getpid())],
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=log, env={**os.environ, **(env or {})})
 
 
 def run_in_thread(fn):

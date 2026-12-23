@@ -1,0 +1,68 @@
+# Signs a release of the brain and leaves it as a DRAFT. The owner publishes the draft by hand: release/RELEASING.md.
+#
+# It holds the key every AI Suite app trusts, so: started by hand only, from the branch adzim only; the job with the key
+# waits for the owner's approval (the environment brain-release), installs nothing, and uses one action, pinned.
+name: Release the brain
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version in brain/brain.json (1.2.3), as a check
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-brain
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/adzim'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: The brain's tests
+        run: python -m unittest discover -s brain/tests
+
+  sign:
+    if: github.ref == 'refs/heads/adzim'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: brain-release
+    permissions:
+      contents: write # the draft release
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the tags: a version is released once
+      - name: Make the zip
+        run: python3 release/make_release.py build --version "$VERSION"
+      - name: Sign it
+        env:
+          BRAIN_SIGNING_KEY: ${{ secrets.BRAIN_SIGNING_KEY }}
+        run: python3 release/make_release.py sign
+      - name: Make the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "brain-$VERSION" --draft \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Brain $VERSION" --notes "The Agent's brain $VERSION." \
+            "target/brain-release/brain-$VERSION.zip" \
+            target/brain-release/brain-release.json \
+            target/brain-release/brain-release.json.sig

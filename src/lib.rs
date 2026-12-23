@@ -14,13 +14,17 @@
 //! - `settings.json`    {"brain": "claude"|"chatgpt", "model": {brain: id}, "effort": {brain: level}}, by the panel
 //! - `models.json`      the brain's catalog {brain: [{"id", "label", "efforts": [..]}]}, for the pickers
 //! - `stop`, `clear`    present once: stop the answer being made / start a new conversation
+//! - `alerts.json`      {"sound": bool}, by the panel: whether the Agent's end is heard ([`alert`])
 //!
 //! The robot button at the bottom right, or ⌘⇧A, opens and closes it.
+
+pub mod alert;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Key, KeyboardShortcut, Layout, Margin, Modifiers,
@@ -30,6 +34,8 @@ use serde_json::{Value, json};
 
 const BRAINS: [(&str, &str); 2] = [("claude", "Claude"), ("chatgpt", "ChatGPT")];
 const POLL_SECS: f32 = 0.4;
+/// The panel not drawn for this long: the app's window is hidden, and [`watch`] follows the Agent.
+const HIDDEN: Duration = Duration::from_secs(3);
 const INPUT_MAX_LINES: usize = 6;
 const MAX_FILES: usize = 10;
 
@@ -138,6 +144,15 @@ struct Panel {
     usage_mtime: Option<SystemTime>,
     usage_open: bool,
     usage_refreshing: bool,
+    /// The timer of the Agent's work, how it ended, and the sound and notification that say so.
+    alerts: alert::Alerts,
+    /// The last run's end as the brain wrote it ({"id", "kind", "secs"}; Null from an older brain).
+    outcome: Value,
+    /// The brain died at work, or cannot start: the run under way has failed.
+    broken: bool,
+    /// When the panel (or its button) was last drawn, and whether [`watch`] runs.
+    drawn: Instant,
+    watched: bool,
 }
 
 /// This build's `adzim/build.json` (make_app.sh, or adzim/build-windows.ps1 in filmcraft-adzim on Windows).
@@ -377,8 +392,9 @@ fn effort_label(e: &str) -> &str {
     }
 }
 
-/// `Contents/Resources/adzim/kraf_otak.py` beside the running app (Windows: `<app>\adzim\kraf_otak.py`), or
-/// `ADZIM_OTAK` (a build run from the repo).
+/// What starts the brain, in `Contents/Resources/adzim` beside the running app (Windows: `<app>\adzim`):
+/// `agent_boot.py`, which picks the newest brain on this computer, else `kraf_otak.py` itself; or `ADZIM_OTAK` (a build
+/// run from the repo).
 fn brain_script() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("ADZIM_OTAK")
         .map(PathBuf::from)
@@ -386,7 +402,23 @@ fn brain_script() -> Option<PathBuf> {
     {
         return Some(p);
     }
-    resource("kraf_otak.py")
+    resource(BOOT).or_else(|| resource("kraf_otak.py"))
+}
+
+const BOOT: &str = "agent_boot.py";
+
+/// What the script of [`brain_script`] is told: `agent_boot.py` starts the brain it is given.
+fn brain_args(script: &std::path::Path) -> &'static [&'static str] {
+    if script.file_name().is_some_and(|n| n == BOOT) {
+        &["kraf_otak"]
+    } else {
+        &[]
+    }
+}
+
+/// `agent_alert.py`, beside the brain's script: the sound and the notification.
+fn alert_script() -> Option<PathBuf> {
+    Some(brain_script()?.with_file_name("agent_alert.py")).filter(|p| p.is_file())
 }
 
 /// The folder with uv.exe, codex.exe and the other tools (Windows), for the app in `app`: its own `tools\` when it
@@ -511,6 +543,11 @@ impl Panel {
             usage_mtime: None,
             usage_open: false,
             usage_refreshing: false,
+            alerts: alert::Alerts::load(&dir),
+            outcome: Value::Null,
+            broken: false,
+            drawn: Instant::now(),
+            watched: false,
             dir,
         };
         p.poll(true);
@@ -526,6 +563,47 @@ impl Panel {
 
     fn brain_running(&mut self) -> bool {
         matches!(self.child.as_mut().map(|c| c.try_wait()), Some(Ok(None)))
+    }
+
+    /// The Agent works, or a message waits for it.
+    fn working(&self) -> bool {
+        self.busy || !self.pending.is_empty()
+    }
+
+    /// The timer's line above the chat box: the time so far, or how the last run ended and its total. The flag: running.
+    fn run_line(&self) -> Option<(String, bool)> {
+        if let Some(d) = self.alerts.running() {
+            return Some((format!("Working for {}", alert::clock(d)), true));
+        }
+        let (end, d) = self.alerts.last()?;
+        Some((end.words(d), false))
+    }
+
+    /// The brain's progress line without the time in it, while the timer shows a better one.
+    fn status_shown(&self) -> String {
+        if self.alerts.running().is_some() {
+            without_time(&self.status)
+        } else {
+            self.status.clone()
+        }
+    }
+
+    /// Follows the timer and tells how a run ended; after each poll. `focused` = the app's window is in front.
+    fn alert(&mut self, focused: bool) {
+        let title = app_title(self.app);
+        let now = alert::Now {
+            app: &title,
+            focused,
+            recording: RECORDING.load(Ordering::Relaxed),
+            python: &brain_command,
+            script: alert_script(),
+        };
+        if std::mem::take(&mut self.broken) {
+            self.alerts.fail(&now);
+        }
+        let busy = self.working();
+        let outcome = Some(&self.outcome).filter(|o| o.is_object());
+        self.alerts.update(busy, outcome, &now);
     }
 
     fn models(&self) -> Vec<ModelOpt> {
@@ -573,6 +651,9 @@ impl Panel {
                 .unwrap_or("no reason given")
                 .trim();
             self.note = format!("The Agent stopped and is started again: {why}");
+            // what it worked on is lost; a message it had not taken yet is still there for the next one
+            self.broken = self.pending.is_empty();
+            self.busy = false;
         }
         if self.started.is_some_and(|t| t.elapsed().as_secs() < 10) {
             return;
@@ -583,6 +664,7 @@ impl Panel {
                 "{}'s Agent brain is missing (Resources/adzim/kraf_otak.py)",
                 display(self.app)
             );
+            self.broken = true;
             return;
         };
         // the sign-ins are not known until this brain has looked at them
@@ -590,6 +672,7 @@ impl Panel {
         self.logins.clear();
         let log = std::fs::File::create(self.dir.join("otak.log")).ok();
         let mut cmd = brain_command(&script);
+        cmd.args(brain_args(&script));
         cmd.env("ADZIM_DIR", &self.dir)
             .env("ADZIM_APP", self.app)
             .env("ADZIM_PPID", std::process::id().to_string());
@@ -607,7 +690,10 @@ impl Panel {
                 let _ = std::fs::write(self.dir.join("brain.pid"), c.id().to_string());
                 self.child = Some(c);
             }
-            Err(e) => self.note = format!("Could not start the Agent's brain: {e}"),
+            Err(e) => {
+                self.note = format!("Could not start the Agent's brain: {e}");
+                self.broken = true;
+            }
         }
     }
 
@@ -732,6 +818,7 @@ impl Panel {
             .retain(|(id, _, _)| !ids.contains(&id.as_str()));
         self.busy = v["busy"].as_bool().unwrap_or(false);
         self.status = v["status"].as_str().unwrap_or("").into();
+        self.outcome = v["outcome"].clone();
     }
 
     fn attach(&mut self, paths: Vec<String>) {
@@ -759,6 +846,7 @@ impl Panel {
                 self.pending
                     .push((id, text, std::mem::take(&mut self.files)));
                 self.input.clear();
+                self.alerts.sent();
             }
             Err(e) => self.note = format!("Could not send: {e}"),
         }
@@ -1088,9 +1176,11 @@ enum Glyph {
     Plus,
     Up,
     Stop,
+    /// A loudspeaker: with its waves (on), or struck through (off).
+    Sound(bool),
 }
 
-/// A round button with a drawn glyph ("+", send, stop).
+/// A round button with a drawn glyph ("+", send, stop, the sound).
 fn round_button(
     ui: &mut egui::Ui,
     size: f32,
@@ -1142,11 +1232,46 @@ fn round_button(
         Glyph::Stop => {
             p.rect_filled(Rect::from_center_size(c, vec2(k * 1.4, k * 1.4)), 2.0, fg);
         }
+        Glyph::Sound(on) => {
+            let at = |x: f32, y: f32| c + vec2(x * k, y * k);
+            p.rect_filled(Rect::from_min_max(at(-1.15, -0.4), at(-0.5, 0.4)), 0.0, fg);
+            let cone = vec![at(-0.7, -0.4), at(0.0, -1.0), at(0.0, 1.0), at(-0.7, 0.4)];
+            p.add(egui::Shape::convex_polygon(cone, fg, Stroke::NONE));
+            let s = Stroke::new(1.4, fg);
+            if on {
+                for r in [0.55, 1.1] {
+                    let wave = (-4..=4).map(|i| {
+                        let a = i as f32 * 0.22;
+                        at(0.15 + r * a.cos(), r * a.sin())
+                    });
+                    p.add(egui::Shape::line(wave.collect(), s));
+                }
+            } else {
+                p.line_segment([at(0.4, -0.5), at(1.3, 0.5)], s);
+                p.line_segment([at(1.3, -0.5), at(0.4, 0.5)], s);
+            }
+        }
+    }
+    if resp.has_focus() {
+        p.circle_stroke(c, size / 2.0 - 0.5, Stroke::new(2.0, t.accent_hover));
     }
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+/// "Moving a layer (Claude) · 2 min · 5 steps done" without "2 min" (the brain writes "40 s", "2 min" or "1 h 05 min").
+fn without_time(status: &str) -> String {
+    let is_time = |part: &str| {
+        let words: Vec<&str> = part.split(' ').collect();
+        words.len().is_multiple_of(2)
+            && words
+                .chunks(2)
+                .all(|w| w[0].parse::<u32>().is_ok() && matches!(w[1], "s" | "min" | "h"))
+    };
+    let parts = status.split(" · ").filter(|part| !is_time(part));
+    parts.collect::<Vec<_>>().join(" · ")
 }
 
 /// One message: Adzim's at the left after the mark, the editor's at the right in the accent.
@@ -1314,7 +1439,7 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
     if close_resp.clicked() {
         close = true;
     }
-    let working = p.busy || !p.pending.is_empty();
+    let working = p.working();
     let running = p.brain_running();
     let (dot, words) = if p.needs_login() {
         let n = login_names(&p.login_for).0;
@@ -1334,7 +1459,7 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
             if p.status.is_empty() {
                 "Working…".to_string()
             } else {
-                p.status.clone()
+                p.status_shown()
             },
         )
     } else if running && p.login_of(&p.brain).is_empty() {
@@ -1748,11 +1873,15 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
     } else {
         input_h.max(32.0) + chips_h + 18.0
     };
-    let list_h = (ui.available_height() - composer_h - 10.0).max(48.0);
+    // the timer: its line sits between the conversation and the composer, once there was a message
+    let run = p.run_line();
+    let run_h = if run.is_some() { 22.0 } else { 0.0 };
+    let list_h = (ui.available_height() - composer_h - run_h - 10.0).max(48.0);
     let roomy = list_h > 230.0;
 
     // ---- the conversation
     let mut suggestion = None;
+    let status = p.status_shown();
     egui::ScrollArea::vertical()
         .id_salt("adzim-chat-scroll")
         .max_height(list_h)
@@ -1835,10 +1964,10 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
                                         t.accent_hover.gamma_multiply(a),
                                     );
                                 }
-                                let s = if p.status.is_empty() {
+                                let s = if status.is_empty() {
                                     "Thinking…"
                                 } else {
-                                    p.status.as_str()
+                                    status.as_str()
                                 };
                                 ui.label(RichText::new(s).font(font(12.0)).color(t.text_dim));
                             });
@@ -1850,6 +1979,23 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
         });
     if let Some(s) = suggestion {
         p.input = s;
+    }
+
+    // ---- the timer: the time so far, then the total and how it ended
+    if let Some((line, running)) = run {
+        let size = vec2(ui.available_width(), run_h - ui.spacing().item_spacing.y);
+        let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+        let colour = if running { t.accent_hover } else { t.text_dim };
+        let line = RichText::new(line).font(font(11.5)).color(colour);
+        let label = ui.put(r, egui::Label::new(line));
+        if running {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        } else {
+            // a screen reader says how it ended, not each second
+            ui.ctx().accesskit_node_builder(label.id, |n| {
+                n.set_live(egui::accesskit::Live::Polite);
+            });
+        }
     }
 
     // ---- the composer: references, the input (grows, then scrolls), then "+", model, effort and send
@@ -1936,9 +2082,28 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
                 {
                     want_pick = true;
                 }
+                let on = p.alerts.sound_on;
+                let colour = if on { t.text } else { t.text_dim };
+                let sound = round_button(ui, 28.0, Glyph::Sound(on), None, colour, t, true);
+                sound.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::Role::Button, true, on, "Agent sounds")
+                });
+                let tip = if on {
+                    "Agent sounds are on: a short sound when the Agent is done, fails or asks you something. Click to turn them off"
+                } else {
+                    "Agent sounds are off. Click to turn them on"
+                };
+                if sound.on_hover_text(tip).clicked() {
+                    p.alerts.set_sound(!on);
+                }
                 let gap = ui.spacing().item_spacing.x;
                 let room = (ui.available_width() - 30.0 - 3.0 * gap - 4.0).max(60.0);
                 let compact = room < 220.0;
+                let model_chars = match room {
+                    r if r < 200.0 => 10,
+                    _ if compact => 14,
+                    _ => 22,
+                };
                 let model_w = (room * 0.56).min(170.0);
                 let effort_w = (room - model_w - gap).clamp(40.0, 130.0);
                 let small = |s: &str| RichText::new(s).font(font(11.5)).color(t.text_dim);
@@ -1951,7 +2116,7 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
                     .map_or_else(|| "Default model".to_string(), |m| m.label.clone());
                 let mut pick_model = None;
                 egui::ComboBox::from_id_salt(("adzim-model", p.brain.clone()))
-                    .selected_text(small(&short(&cur_label, if compact { 10 } else { 22 })))
+                    .selected_text(small(&short(&cur_label, model_chars)))
                     .width(model_w)
                     .show_ui(ui, |ui| {
                         if ui
@@ -2061,6 +2226,7 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
     }
     if stop {
         p.flag("stop");
+        p.alerts.stop_pressed();
     }
     if want_pick {
         p.pick_files();
@@ -2289,6 +2455,72 @@ pub fn typing() -> bool {
         .unwrap_or(false)
 }
 
+/// AudioAI is recording (its record transport runs, count-in included).
+static RECORDING: AtomicBool = AtomicBool::new(false);
+
+/// AudioAI tells the panel whether it is recording: no alert plays a sound meanwhile. Cheap to call at every frame.
+///
+/// The other apps on this computer would be heard in the recording too, so it also leaves a note for their
+/// `agent_alert.py`: `recording` in the suite's shared folder, holding this app's process id.
+pub fn set_recording(on: bool) {
+    if RECORDING.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    if let Some(note) = shared_dir().map(|d| d.join("recording")) {
+        if on {
+            let _ = note.parent().map(std::fs::create_dir_all);
+            let _ = std::fs::write(note, std::process::id().to_string());
+        } else {
+            let _ = std::fs::remove_file(note);
+        }
+    }
+}
+
+/// What the suite's apps share on this computer.
+fn shared_dir() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+    } else {
+        PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support")
+    };
+    Some(base.join("AI Suite Data")).filter(|d| d.is_absolute())
+}
+
+/// Whether one of the app's windows has the keyboard and is not minimised. Without word of any window (a test), the
+/// input's own focus.
+fn in_front(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        let windows = i.raw.viewports.values();
+        let known: Vec<bool> = windows
+            .filter_map(|v| Some(v.focused? && v.minimized != Some(true)))
+            .collect();
+        if known.is_empty() {
+            i.raw.focused
+        } else {
+            known.contains(&true)
+        }
+    })
+}
+
+/// Follows the Agent while the app's window is minimised or covered: the interface is not drawn then, so nothing else
+/// would see it finish. Ends with the run.
+fn watch() {
+    loop {
+        std::thread::sleep(Duration::from_secs_f32(POLL_SECS));
+        let Ok(mut guard) = PANEL.lock() else { return };
+        let Some(p) = guard.as_mut() else { return };
+        if p.drawn.elapsed() >= HIDDEN {
+            p.ensure_brain();
+            p.poll(true);
+            p.alert(false);
+        }
+        if p.alerts.running().is_none() {
+            p.watched = false;
+            return;
+        }
+    }
+}
+
 /// Draws the robot button and, when open, the panel. Call once per frame, after the app's own interface.
 pub fn show(ctx: &egui::Context, app: &'static str) {
     let Ok(mut guard) = PANEL.lock() else { return };
@@ -2302,8 +2534,12 @@ pub fn show(ctx: &egui::Context, app: &'static str) {
         p.open = !p.open;
     }
     p.poll(false);
-    if p.open {
+    p.drawn = Instant::now();
+    p.alert(in_front(ctx));
+    if p.open || p.alerts.running().is_some() {
         p.ensure_brain();
+    }
+    if p.open {
         window(ctx, p);
     } else {
         ctx.data_mut(|d| d.remove::<egui::Rect>(egui::Id::unique("agent-panel-drop-rect")));
@@ -2312,7 +2548,11 @@ pub fn show(ctx: &egui::Context, app: &'static str) {
         }
     }
     p.was_open = p.open;
-    let busy = p.busy || !p.pending.is_empty();
+    if p.alerts.running().is_some() && !p.watched {
+        p.watched = true;
+        std::thread::spawn(watch);
+    }
+    let busy = p.working();
     let t = Tokens::of(&ctx.global_style().visuals);
     egui::Area::new(egui::Id::unique("adzim_button"))
         .anchor(Align2::RIGHT_BOTTOM, vec2(-14.0, -34.0))
@@ -2486,6 +2726,82 @@ mod tests {
             "the brain's progress line is what the panel shows"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The run is timed from the message to its end; the watcher sees that end with the window minimised.
+    #[test]
+    fn a_run_is_timed_and_its_end_is_seen_while_the_window_is_hidden() {
+        let dir = folder("timer");
+        let mut p = Panel::new_in("WordAI", dir.clone());
+        p.alert(true);
+        p.input = "make a table".into();
+        p.send();
+        assert!(p.alerts.running().is_some());
+        p.broken = false; // the test has no brain to start
+        let id = p.pending[0].0.clone();
+        let state = |busy: bool, outcome: Value| {
+            let lines = json!([{"who": "me", "text": "make a table", "id": id}]);
+            let v = json!({"lines": lines, "busy": busy, "status": "", "outcome": outcome});
+            let _ = write_atomic(&dir.join("state.json"), &v.to_string());
+        };
+        state(true, Value::Null);
+        p.poll(true);
+        p.alert(true);
+        assert!(p.alerts.running().is_some() && p.alerts.last().is_none());
+        std::thread::sleep(Duration::from_millis(50)); // another time on the file
+        state(false, json!({"id": 1, "kind": "question", "secs": 2}));
+        p.started = Some(Instant::now()); // as if a brain had just been started
+        p.drawn = Instant::now()
+            .checked_sub(HIDDEN)
+            .unwrap_or_else(Instant::now);
+        if let Ok(mut panel) = PANEL.lock() {
+            *panel = Some(p);
+        }
+        watch();
+        let p = PANEL.lock().ok().and_then(|mut panel| panel.take());
+        let end = p.and_then(|p| p.alerts.last()).map(|(kind, _)| kind);
+        assert_eq!(end, Some(alert::Outcome::Question));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A brain that dies at work ends the run as failed; a message it had not taken waits for the next brain.
+    #[test]
+    fn a_brain_that_dies_at_work_has_failed() {
+        for waiting in [false, true] {
+            let dir = folder(&format!("dies{waiting}"));
+            let mut p = Panel::new_in("WordAI", dir.clone());
+            p.alert(true);
+            p.alerts.sent();
+            p.busy = true;
+            p.alert(true);
+            if waiting {
+                p.pending.push(("m2".into(), "and this".into(), Vec::new()));
+            }
+            let program = if cfg!(windows) { "hostname" } else { "true" };
+            let mut brain = std::process::Command::new(program);
+            let mut child = no_window(&mut brain)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("a program that ends at once");
+            let _ = child.wait();
+            p.child = Some(child);
+            p.started = Some(Instant::now()); // the next brain is not started yet
+            p.ensure_brain();
+            p.alert(true);
+            let end = p.alerts.last().map(|(kind, _)| kind);
+            assert_eq!(end, (!waiting).then_some(alert::Outcome::Failed));
+            assert_eq!(p.alerts.running().is_some(), waiting);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn the_brains_minutes_give_way_to_the_timer() {
+        for time in ["40 s", "2 min", "1 h 05 min"] {
+            let line = format!("Editing (Claude) · {time} · 5 steps done");
+            assert_eq!(without_time(&line), "Editing (Claude) · 5 steps done");
+        }
+        assert_eq!(without_time("Thinking (Claude)"), "Thinking (Claude)");
     }
 
     #[test]
