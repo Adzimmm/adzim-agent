@@ -393,14 +393,24 @@ fn tools_dir(app: &std::path::Path) -> PathBuf {
     }
 }
 
+/// The Python that comes with the tools, in `tools`: nothing to download on a new computer.
+fn own_python(tools: &std::path::Path) -> Option<PathBuf> {
+    Some(tools.join("python").join("python.exe")).filter(|p| p.is_file())
+}
+
 /// The brain's command: python3 from the PATH the launcher set (Homebrew's first) on the Mac; on Windows
-/// `uv.exe` from [`tools_dir`] (Python 3.12, downloaded by uv the first time), or python from the PATH in a dev build.
+/// the Python in [`tools_dir`], else its `uv.exe` (Python 3.12, downloaded by uv the first time), or python from the PATH in a dev build.
 fn brain_command(script: &std::path::Path) -> std::process::Command {
     if cfg!(windows) {
-        let uv = std::env::current_exe()
+        let tools = std::env::current_exe()
             .ok()
-            .and_then(|e| Some(tools_dir(e.parent()?).join("uv.exe")))
-            .filter(|u| u.is_file());
+            .and_then(|e| Some(tools_dir(e.parent()?)));
+        if let Some(python) = tools.as_deref().and_then(own_python) {
+            let mut c = std::process::Command::new(python);
+            c.args(["-I", "-B"]).arg(script);
+            return c;
+        }
+        let uv = tools.map(|t| t.join("uv.exe")).filter(|u| u.is_file());
         if let Some(uv) = uv {
             let mut c = std::process::Command::new(uv);
             c.args([
@@ -542,7 +552,13 @@ impl Panel {
         if self.brain_running() {
             return;
         }
-        self.child = None;
+        if self.child.take().is_some() {
+            // it ended by itself: the end of its log says why (it is started again below)
+            let log = std::fs::read(self.dir.join("otak.log")).unwrap_or_default();
+            let log = String::from_utf8_lossy(&log);
+            let why = log.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no reason given").trim();
+            self.note = format!("The Agent stopped and is started again: {why}");
+        }
         if self.started.is_some_and(|t| t.elapsed().as_secs() < 10) {
             return;
         }
@@ -554,6 +570,9 @@ impl Panel {
             );
             return;
         };
+        // the sign-ins are not known until this brain has looked at them
+        let _ = std::fs::remove_file(self.dir.join("login.json"));
+        self.logins.clear();
         let log = std::fs::File::create(self.dir.join("otak.log")).ok();
         let mut cmd = brain_command(&script);
         cmd.env("ADZIM_DIR", &self.dir)
@@ -572,7 +591,6 @@ impl Panel {
                 // its pid, so the launcher ends only this app's brain (one left from a crash, or at quit)
                 let _ = std::fs::write(self.dir.join("brain.pid"), c.id().to_string());
                 self.child = Some(c);
-                self.note.clear();
             }
             Err(e) => self.note = format!("Could not start the Agent's brain: {e}"),
         }
@@ -635,6 +653,9 @@ impl Panel {
         let lm = std::fs::metadata(&lf).and_then(|m| m.modified()).ok();
         if lm != self.login_mtime {
             self.login_mtime = lm;
+            if lm.is_some() {
+                self.note.clear(); // the brain runs
+            }
             let v = read_json(&lf).unwrap_or(Value::Null);
             for b in login_brains() {
                 let e = &v[*b];
@@ -1283,6 +1304,8 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
                 p.status.clone()
             },
         )
+    } else if running && p.login_of(&p.brain).is_empty() {
+        (t.text_faint, "Getting the Agent ready…".to_string())
     } else if running {
         (
             Color32::from_rgb(0x3f, 0xd0, 0x8a),
@@ -2073,16 +2096,14 @@ fn login_screen(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) {
         );
         ui.add_space(16.0);
         if waiting {
+            // what it waits for: Claude Code's install, the editor in the browser, or the brain's first answer
+            let what = if p.login_detail.is_empty() { "Waiting for you in the browser…" } else { p.login_detail.as_str() };
             ui.horizontal(|ui| {
-                let w = 18.0 + 8.0 + ui.painter().layout_no_wrap("Waiting for you in the browser…".into(), font(12.0), t.text).size().x;
+                let w = 18.0 + 8.0 + ui.painter().layout_no_wrap(what.into(), font(12.0), t.text).size().x;
                 ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
                 ui.add(egui::Spinner::new().size(18.0).color(t.accent));
-                ui.label(RichText::new("Waiting for you in the browser…").font(font(12.0)).color(t.text));
+                ui.label(RichText::new(what).font(font(12.0)).color(t.text));
             });
-            if !p.login_detail.is_empty() {
-                ui.add_space(2.0);
-                ui.label(RichText::new(&p.login_detail).font(font(11.0)).color(t.text_dim));
-            }
             ui.add_space(12.0);
             let again = egui::Button::new(RichText::new("Open the sign-in page again").font(font(12.0))).corner_radius(8.0).min_size(vec2(220.0, 30.0));
             if ui.add_enabled(!p.login_url.is_empty(), again).on_hover_text("If the browser did not open, or you closed it").clicked() {
@@ -2101,9 +2122,11 @@ fn login_screen(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) {
             if ui.add(b).on_hover_text(format!("Opens {name}'s sign-in page in your browser")).clicked() {
                 p.start_login(&brain);
             }
-            if !p.login_detail.is_empty() && p.login_state == "error" || p.login_detail.contains("Try again") {
+            if !p.login_detail.is_empty() {
                 ui.add_space(8.0);
-                ui.label(RichText::new(&p.login_detail).font(font(11.5)).color(Color32::from_rgb(0xff, 0x4d, 0x5e)));
+                let red = p.login_state == "error" || p.login_detail.contains("Try again");
+                let c = if red { Color32::from_rgb(0xff, 0x4d, 0x5e) } else { t.text_dim };
+                ui.label(RichText::new(&p.login_detail).font(font(11.5)).color(c));
             }
         }
         ui.add_space(18.0);
