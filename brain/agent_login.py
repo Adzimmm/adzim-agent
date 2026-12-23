@@ -5,24 +5,34 @@ The panel drops a flag file in the Agent's folder (login, logout: its text names
 login.json {brain: {"state": "in"|"out"|"waiting"|"error", "detail", "url", "t"}}. Here:
 
 - Claude Code is installed first, with Anthropic's own installer, on a computer that has none (Codex comes with the apps);
-- `claude auth login` / `codex login` run with no window and open the sign-in page in the browser;
-- after a sign-in the brain is asked for one word, so "signed in" also means it answers;
+- `claude auth login` / `codex login` run with no window and open the sign-in page in the browser. The editor allows it
+  there and is signed in; there is never a code to copy;
+- Log in pressed while one is waiting starts it over: the old one ends, and the tool opens a fresh page;
+- after a sign-in the brain is asked for one word: when the service refuses it after all, it is signed out again;
 - a sign-in or sign-out made elsewhere (AI Suite, another app, a terminal) shows here within seconds;
-- a sign-in the service no longer takes (expired, taken back) counts as signed out until a new one is made."""
-import json, os, re, shutil, subprocess, sys, tempfile, threading, time
+- a sign-in the service no longer takes (expired, taken back) counts as signed out until a new one is made;
+- a sign-in still waiting for the browser ends with the brain: left alone it would hold its port, and the next one fails."""
+import atexit, json, os, queue, re, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
+
+from agent_child import tie
 
 WIN = os.name == "nt"
 NO_WINDOW = {"creationflags": 0x08000000} if WIN else {}   # CREATE_NO_WINDOW: no console flashing up
 UTF8 = {"text": True, "encoding": "utf-8", "errors": "replace"}
 BRAINS = ("claude", "chatgpt")
 LABEL = {"claude": "Claude", "chatgpt": "ChatGPT"}
-NOT_HERE = {"claude": "Claude Code is not on this computer yet. Logging in installs it first.",
-            "chatgpt": "Codex (the ChatGPT helper) is missing. Install AI Suite again to get it back."}
+NOT_HERE = {"claude": "Claude Code is not on this computer yet. Logging in installs it first (about 330 MB, a few minutes).",
+            "chatgpt": "Codex (the ChatGPT helper) is not on this computer. Open AI Suite and click Install beside ChatGPT, then log in."}
+# what the editor does while a sign-in waits
+WAITING = {"claude": "Press Authorize in your browser. This signs in by itself.",
+           "chatgpt": "Sign in to ChatGPT in your browser. The rest happens by itself."}
 LOGIN_MAX = 600       # seconds for the editor to finish in the browser
-INSTALL_MAX = 1800    # seconds for Claude Code's download (about 300 MB)
+INSTALL_MAX = 1800    # seconds for Claude Code's download (about 330 MB)
 # the progress bar makes Windows PowerShell 5's downloads many times slower; TLS 1.2 is off by default in old ones
-INSTALL = (["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+# by its full path: the PATH need not have it
+POWERSHELL = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+INSTALL = ([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
             "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = "
             "[Net.ServicePointManager]::SecurityProtocol -bor 3072; irm https://claude.ai/install.ps1 | iex"] if WIN
            else ["bash", "-c", "curl -fsSL https://claude.ai/install.sh | bash"])
@@ -92,7 +102,10 @@ class Logins:
         self.signed_in, self.note = signed_in or (lambda b: None), note or (lambda t: None)
         self.lock = threading.Lock()          # login.json
         self.busy = threading.Lock()          # one sign-in at a time
+        self.turn = threading.Lock()          # the five below: the panel's presses against the sign-in at work
         self.proc, self.brain, self.cancelled = None, "", False
+        self.phase = ""                       # of that sign-in: install, page (waits for the browser), done, ask
+        self.wanted, self.worker = "", False  # the brain to sign in to next; whether a thread is at it
         self.ended = {}                       # brain: its credentials when the service refused them, and when
         self.seen, self.asked = {}, {}
 
@@ -108,6 +121,11 @@ class Logins:
             for i in range(20):               # Windows: not while the panel reads it
                 try: tmp.replace(f); return
                 except PermissionError: time.sleep(0.05)
+
+    def show(self):
+        """has the panel read login.json again, over the "waiting" it showed when Log in was pressed"""
+        try: os.utime(self.dir / "login.json")
+        except OSError: pass
 
     def check(self, brain):
         """the brain's sign-in on this computer (exit 0 when signed in), written to login.json"""
@@ -146,76 +164,151 @@ class Logins:
             if self.sign(b) != self.seen.get(b) or (not WIN and time.time() - self.asked.get(b, 0) > 60): self.check(b)
 
     # ---- signing in and out
-    def run(self, brain, cmd, limit, line=lambda t: False):
-        """a tool with no window, whose Cancel is `self.proc`; `line` sees its output and ends the wait when it says so"""
-        # stdin stays open (and empty): Claude Code's login waits there for a pasted code if the browser's return fails
+    def run(self, brain, cmd, limit, line=lambda t: False, done=lambda: False):
+        """a tool with no window, whose Cancel is `self.end`; `line` sees its output, `done` is asked in between, and either
+        ends the wait by saying so"""
+        # stdin stays open (and empty): Claude Code's login reads it, and ends when it is closed
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **UTF8, **NO_WINDOW)
-        self.proc = p
+        with self.turn: self.proc = p
+        if cmd is not INSTALL: tie(p)          # a sign-in ends with the brain, even one that is killed
         if self.cancelled: self.end()
-        timer = threading.Timer(limit, self.end); timer.start()
-        out = []
-        for l in p.stdout:
+        # read in a thread: a browser it opened may hold on to its output after it has ended
+        lines, out, late = queue.Queue(), [], time.time() + limit
+        reader = threading.Thread(target=lambda: [lines.put(l) for l in p.stdout] + [lines.put(None)], daemon=True); reader.start()
+        while True:
+            try: l = lines.get(timeout=0.25)
+            except queue.Empty:
+                if p.poll() is not None or done(): break
+                if time.time() > late: self.end()
+                continue
+            if l is None: break
             out.append(l); self.log(f"login ({brain}): " + re.sub(r"(https://[^?\s]+)\?\S+", r"\1?…", l.rstrip())[:200])   # not the page's one-time codes
             if line(l): break
-        timer.cancel()
         try: p.wait(timeout=5)
-        except subprocess.TimeoutExpired: self.end()
-        self.proc = None
+        except subprocess.TimeoutExpired: self.end(); p.wait(timeout=30)
+        with self.turn: self.proc = None
+        reader.join(1); p.stdin.close()
+        if not reader.is_alive(): p.stdout.close()
         return p.returncode, "".join(out)
 
     def end(self):
         p = self.proc
         if not p: return
-        if WIN: subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True, **NO_WINDOW)   # with what it started
+        # with what it started, but not from a sign-in's own .exe: that may be the editor's browser
+        if WIN and (self.phase == "install" or not str(p.args[0]).lower().endswith(".exe")):
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True, **NO_WINDOW)
         try: p.kill()
         except OSError: pass
+
+    def close(self):
+        """the brain ends: a sign-in still waiting ends too"""
+        self.cancel()
+
+    def cancel(self):
+        with self.turn: self.wanted, self.cancelled = "", True
+        self.end()
+
+    def press(self, brain):
+        """Log in: starts a sign-in. One that waits in the browser ends first, and this one follows it; a sign-in to the
+        same brain that needs nothing from the editor just now (Claude Code's install, its last steps) goes on instead"""
+        with self.turn:
+            if self.worker and brain == self.brain and self.phase in ("", "install", "done"): self.show(); return
+            self.wanted = brain
+            if self.worker:
+                if self.phase in ("", "install", "page"): self.cancelled = True
+            else: self.worker = True; threading.Thread(target=self.work, daemon=True).start()
+            over = self.cancelled
+        if over: self.end()
+
+    def work(self):
+        """one sign-in after another, never two at once"""
+        while True:
+            with self.turn:
+                brain, self.wanted = self.wanted, ""
+                if not brain: self.worker = False; return
+                self.brain, self.phase, self.cancelled = brain, "", False
+            try: self.login(brain, True)
+            except Exception as e: self.log(f"sign-in: {e}"); self.state(brain, "error", f"The sign-in failed: {str(e)[:160]}")
+
+    def at(self, phase):
+        """the sign-in's next phase; False when it was cancelled meanwhile"""
+        with self.turn: self.phase = phase; return not self.cancelled
+
+    def stopped(self, brain):
+        """cancelled: its state is looked up again, unless it only starts over (then it goes on "waiting")"""
+        if self.wanted != brain: self.check(brain)
 
     def install_claude(self):
         """Claude Code, with Anthropic's own installer (into ~/.local/bin), when this computer has none: "" or why not"""
         if here("claude"): return ""
-        self.state("claude", "waiting", "Installing Claude Code (about 300 MB, the first time only)…")
+        self.state("claude", "waiting", "Installing Claude Code (about 330 MB, the first time only)…")
         try: code, out = self.run("claude", INSTALL, INSTALL_MAX)
         except OSError as e: code, out = -1, str(e)
         if here("claude"): return ""
         return f"Claude Code could not be installed. Check the internet connection, then try again. ({last_line(out) or f'exit code {code}'})"
 
-    def login(self, brain):
+    def login(self, brain, pressed=False):
         """a sign-in, start to end: it opens the browser and waits until the editor finishes there"""
-        if not self.busy.acquire(blocking=False): return
+        if not self.busy.acquire(blocking=pressed): return
         try:
-            self.brain, self.cancelled = brain, False
+            if not pressed: self.brain, self.cancelled = brain, False
             self.state(brain, "waiting", "Opening the sign-in page in your browser…")
+            if not self.at("install"): self.stopped(brain); return
             why = self.install_claude() if brain == "claude" else ("" if here("codex") else NOT_HERE["chatgpt"])
-            if self.cancelled: self.check(brain); return
+            if not self.at("page"): self.stopped(brain); return
             if why: self.log(why); self.state(brain, "error", why); return
-            page = []
+            page, before = [], credentials(brain)
+            looked = [before]
+            def won():
+                """signed in: the tool may still be busy or wait, the editor need not"""
+                with self.turn: self.phase = "done"; self.wanted = "" if self.wanted == brain else self.wanted   # nothing to start over
+                if not self.cancelled: self.state(brain, "waiting", f"Signed in. Checking that {LABEL[brain]} answers…")
+                return True
             def line(l):
-                m = re.search(r"https://\S+", l)
-                if m and not page:
-                    page.append(m.group(0)); self.state(brain, "waiting", "Finish signing in in your browser.", page[0])
-                return bool(re.search(r"(?i)login successful|successfully logged in", l))
-            self.state(brain, "waiting", "Finish signing in in your browser.")
+                # Claude Code prints another page than it opens: one that ends in a code to copy. It is never shown
+                m = brain != "claude" and re.search(r"https://\S+", l)
+                if m and not page: page.append(m.group(0)); self.state(brain, "waiting", WAITING[brain], page[0])
+                return bool(re.search(r"(?i)login successful|successfully logged in", l)) and won()
+            def done():
+                """the sign-in is there, whatever the tool says; also one made in another app meanwhile"""
+                c = credentials(brain)
+                if c == looked[0]: return False
+                looked[0] = c
+                return c is not None and self.is_in(brain) and won()
+            self.state(brain, "waiting", WAITING[brain])
             cmd = [exe("claude"), "auth", "login", "--claudeai"] if brain == "claude" else [exe("codex"), "login"]
-            before = credentials(brain)
-            try: code, out = self.run(brain, cmd, LOGIN_MAX, line)
+            try: code, out = self.run(brain, cmd, LOGIN_MAX, line, done)
             except OSError as e: self.state(brain, "error", f"Could not start the sign-in: {str(e)[:160]}"); return
-            if self.cancelled: self.check(brain); return
+            if self.cancelled and self.phase != "done": self.stopped(brain); return
             if code == 0 or credentials(brain) != before: self.ended.pop(brain, None)   # a new sign-in
-            self.state(brain, "waiting", f"Signed in. Checking that {LABEL[brain]} answers…")
-            if not self.is_in(brain):
-                said = [l for l in out.splitlines() if re.search(r"(?i)error|fail|in use|denied", l)]
-                self.state(brain, "out", "The sign-in was not finished. Try again." + (f" ({last_line(said[-1])})" if said else "")); return
-            why = ask(brain)
+            tries = 10 if self.phase == "done" else 1      # it says so a moment before the file is there
+            while not self.is_in(brain):
+                tries -= 1
+                if not tries: self.state(brain, "out", self.unfinished(brain, out)); return
+                time.sleep(0.5)
+            if self.refused(brain): self.state(brain, "out", self.unfinished(brain, out)); return   # still the old, ended one
+            self.check(brain)                              # in, from here on: the question is only to be sure
+            self.at("ask"); why = ask(brain)
+            if self.wanted == brain: return
             if self.cancelled: why = ""
             if why and sign_in_ended(why): self.refuse(brain); return
-            self.check(brain)
             if why:
                 self.log(f"{brain} is signed in but does not answer: {why}")
                 self.note(f"{LABEL[brain]} is signed in, but it did not answer a short test: {why}")
             else: self.log(f"{LABEL[brain]}: signed in, and it answers")
             self.signed_in(brain)
         finally:
-            self.brain = ""; self.busy.release()
+            with self.turn: self.brain, self.phase = self.wanted, ""   # `look` keeps off the one that is next
+            self.busy.release()
+
+    def unfinished(self, brain, out):
+        """why a sign-in ended without one, for the editor"""
+        if brain == "chatgpt" and re.search(r"(?i)cancell?ed", out):      # Codex ends another one that waits, to have its port
+            return "Another ChatGPT sign-in was started, in another app or in AI Suite, and took over from this one. Finish that one, or try again here."
+        if re.search(r"(?i)in use|port.*unavailable", out):
+            return f"Another {LABEL[brain]} sign-in is still waiting, in another app or in AI Suite. Finish or cancel it there, then try again."
+        said = [l for l in out.splitlines() if re.search(r"(?i)error|fail|denied", l)]
+        return "The sign-in was not finished. Try again." + (f" ({last_line(said[-1])})" if said else "")
 
     def is_in(self, brain):
         cmd = [exe("claude"), "auth", "status", "--text"] if brain == "claude" else [exe("codex"), "login", "status"]
@@ -240,9 +333,14 @@ class Logins:
         return t if t in BRAINS else BRAINS[0]
 
     def flags(self):
+        def when(name):
+            try: return (self.dir / name).stat().st_mtime_ns
+            except OSError: return 0
+        first = when("login_cancel") < when("login")       # both there: they count in the order they were pressed
+        if first and self.flag("login_cancel"): self.cancel(); self.show()
         b = self.flag("login")
-        if b: threading.Thread(target=self.login, args=(b,), daemon=True).start()
-        if self.flag("login_cancel"): self.cancelled = True; self.end()
+        if b: self.press(b)
+        if self.flag("login_cancel"): self.cancel(); self.show()
         b = self.flag("logout")
         if b: self.logout(b)
 
@@ -256,4 +354,5 @@ class Logins:
                 try: self.flags(); self.look()
                 except Exception as e: self.log(f"sign-ins: {e}")
                 time.sleep(0.4)
+        atexit.register(self.close)
         threading.Thread(target=loop, daemon=True).start()

@@ -27,6 +27,8 @@ import agent_jobs as jobs
 from agent_jobs import Cut, Job
 from agent_login import Logins, exe, sign_in_ended
 import agent_pictures as pictures
+import agent_image as imaging
+import agent_place as placing
 
 # the log (this program's stdout, a file) in UTF-8, not the PC's code page (cp1252 on Windows): a message or an answer
 # with a character cp1252 lacks (an emoji, most scripts) would otherwise stop the brain when it is logged
@@ -203,8 +205,16 @@ def mcp_env():
     return env
 
 
+def app_reach():
+    """how the `pictures` server reaches the app, to put a picture into it"""
+    return placing.settings(APP, [CLI, *A["args"](PORT)], mcp_env())
+
+
 def tool_label(name):
     t = str(name).split("__")[-1]
+    if t in ("generate_image", "image_generation"): return "Generating a picture"
+    if t == "save_image": return "Saving the picture"
+    if t == "place_image": return "Placing the picture"
     if "list" in t or "describe" in t or "help" in t: return "Finding commands"
     if "inspect" in t or "get" in t or "state" in t or "read" in t: return f"Checking the {A['what']}"
     if "export" in t or "render" in t or "screenshot" in t: return "Looking at the result"
@@ -235,7 +245,8 @@ def quiet_job(brain, session):
 
 def run_claude(prompt, session, images=(), model="", effort="", job=None):
     job = job or quiet_job("claude", session)
-    mcp = {"mcpServers": {A["key"]: {"command": CLI, "args": A["args"](PORT), "env": mcp_env()}}}
+    py, pargs = imaging.server("claude", DIR, OUT)      # pictures the editor asks for, made with their ChatGPT plan
+    mcp = {"mcpServers": {A["key"]: {"command": CLI, "args": A["args"](PORT), "env": mcp_env()}, "pictures": {"command": py, "args": pargs, "env": app_reach()}}}
     model = model or os.environ.get("ADZIM_CLAUDE_MODEL", "")   # none: the account's own default (each plan has its own)
     args = [exe("claude"), "-p", prompt, "--output-format", "stream-json", "--verbose",
             *(["--model", model] if model else []), *(["--effort", effort] if effort else []),
@@ -289,7 +300,7 @@ def run_codex(prompt, thread, images=(), model="", effort="", job=None):
            "-c", f'mcp_servers.{k}.args={toml(A["args"](PORT))}',
            "-c", f'mcp_servers.{k}.default_tools_approval_mode="approve"',
            "-c", f'mcp_servers.{k}.tool_timeout_sec={TIMEOUT}',
-           "-c", 'approval_policy="never"']
+           "-c", 'approval_policy="never"', *imaging.codex_settings(DIR, OUT, 120, app_reach())]
     if mcp_env():
         cfg += ["-c", f"mcp_servers.{k}.env={{ {', '.join(f'{n} = {toml(v)}' for n, v in mcp_env().items())} }}"]
     if model or os.environ.get("ADZIM_CODEX_MODEL"): cfg += ["-m", model or os.environ["ADZIM_CODEX_MODEL"]]
@@ -309,6 +320,7 @@ def run_codex(prompt, thread, images=(), model="", effort="", job=None):
         try: m = json.loads(line)
         except ValueError: continue
         job.seen_session(m.get("thread_id"))
+        if m.get("thread_id"): imaging.note_thread(DIR, m["thread_id"])
         item = m.get("item") or {}
         if m.get("type") == "item.started": codex_step(job, item)
         if m.get("type") == "item.completed" and item.get("type") == "agent_message": job.said(item.get("text"))
@@ -500,7 +512,10 @@ def main():
     for d in (DIR / "inbox", WORK, OUT): d.mkdir(parents=True, exist_ok=True)
     guide = HERE / f"{APP.upper()}.md"
     text = (guide.read_text(encoding="utf-8") if guide.is_file() else "") + files_note()
-    for name in ("CLAUDE.md", "AGENTS.md"): (WORK / name).write_text(text, encoding="utf-8")
+    # an app older than this brain: its guide still says the Agent has no pictures of its own
+    text = re.sub(r"No AI image(?: or video)? generation and no paid (?:image )?services\.", "No AI video generation and no paid services.", text)
+    for name, brain in (("CLAUDE.md", "claude"), ("AGENTS.md", "chatgpt")):
+        (WORK / name).write_text(text + imaging.guide(brain, OUT, APP), encoding="utf-8")
     CHAT = Chat()
     threading.Thread(target=PAPAN.tick, daemon=True).start()
     import atexit; atexit.register(PAPAN.stopped)
@@ -508,7 +523,7 @@ def main():
         job = CURRENT.get("job")
         if job and not job.done:
             job.cut = "closed"; UNFINISHED.keep(job)
-        OUTCOMES.forget()
+        OUTCOMES.forget(); LOGINS.close(); imaging.collect(DIR, OUT)
         write_json(DIR / "sessions.json", {}); CHAT.lines = []; CHAT.set(busy=False, status="")
         log("the app quit: the chat is cleared"); os._exit(0)
     signal.signal(signal.SIGTERM, quit_now)
@@ -550,11 +565,13 @@ def main():
         if left and wants_go_on(msgs):
             # "continue": the cut-off job's own session, told what was done; the counts go on from there
             if left.get("brain") == brain and left.get("session"): session = left["session"]
-            prompt = jobs.resume_prompt(left, NAME, A["what"], extra=prompt if last_brain and last_brain != brain else "")
+            prompt = jobs.resume_prompt(left, NAME, A["what"], extra="\n\n".join(
+                filter(None, (imaging.already(DIR), prompt if last_brain and last_brain != brain else ""))))
             job = Job(brain, LABEL[brain], left["request"], session, status, None, before=left)
             log(f"going on with the cut-off job ({left.get('reason')}, {left.get('steps')} steps)")
         else:
             if left: UNFINISHED.drop()        # a new request: the cut-off job is left as it is
+            imaging.begin(DIR)
             job = Job(brain, LABEL[brain], asked or "(the attached files)", session, status, None)
         def keep_session(sid, brain=brain):
             sessions[brain] = sid; write_json(DIR / "sessions.json", sessions)
@@ -575,14 +592,14 @@ def main():
             sessions[brain] = sid; sessions["last"] = brain; last_brain = brain
             write_json(DIR / "sessions.json", sessions)
             UNFINISHED.drop()
-            CHAT.add("adzim", text.strip() or "(no answer)")
+            CHAT.add("adzim", (text.strip() or "(no answer)") + imaging.saved_line(imaging.collect(DIR, OUT)))
             kind = "question" if jobs.asks(text) else "done"
         except Cut as cut:
             kind = jobs.outcome_of(cut.job.cut)
             rec = UNFINISHED.keep(cut.job)
             sessions["last"] = brain; last_brain = brain; write_json(DIR / "sessions.json", sessions)
             if cut.job.partial(): CHAT.add("adzim", cut.job.partial())
-            CHAT.add("note", jobs.cut_note(rec, NAME))
+            CHAT.add("note", jobs.cut_note(rec, NAME) + imaging.saved_line(imaging.collect(DIR, OUT)))
         except FileNotFoundError:
             LOGINS.check(brain)   # the panel offers the sign-in (which installs Claude Code)
             CHAT.add("note", f"{LABEL[brain]} is not installed on this computer ({'claude' if brain == 'claude' else 'codex'} command).")
@@ -595,7 +612,7 @@ def main():
             elif job.steps:
                 # it failed part way (a lost connection): what it did is kept, and "continue" goes on with it
                 job.cut = "error"; rec = UNFINISHED.keep(job)
-                CHAT.add("note", f"{LABEL[brain]} stopped: {e}\n\n" + jobs.cut_note(rec, NAME))
+                CHAT.add("note", f"{LABEL[brain]} stopped: {e}\n\n" + jobs.cut_note(rec, NAME) + imaging.saved_line(imaging.collect(DIR, OUT)))
             else:
                 CHAT.add("note", f"{LABEL[brain]} stopped: {e}")
         finally:

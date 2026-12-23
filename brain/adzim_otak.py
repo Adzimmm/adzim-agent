@@ -22,6 +22,7 @@ import agent_jobs as jobs
 from agent_jobs import Cut, Job
 from agent_login import Logins, exe, sign_in_ended
 import agent_pictures as pictures
+import agent_image as imaging
 
 # UTF-8 everywhere, not the PC's code page (cp1252 on Windows, which lacks many characters an answer, a file name or a
 # tool's output can hold): the log (this program's stdout), the files it keeps, and what it reads from each tool
@@ -142,6 +143,11 @@ def catalog():
 def mcp_env(): return {"ADZIM_DIR": str(DIR), "ADZIM_MEDIA_DIR": MEDIA["dir"]}
 
 
+def picture_folder():
+    """where generated pictures go: Images in the project's media folder, as the studio's; ~/Adzim/PremiereAI/Images before the project is saved"""
+    return Path(MEDIA["dir"] or Path.home() / "Adzim" / "PremiereAI") / "Images"
+
+
 def videokraf_server():
     """the command (and args) of VideoKraf's MCP server: mcp-videokraf.sh on the Mac, its Python twin on Windows"""
     if WIN: return sys.executable, ["-I", str(HERE / "mcp_videokraf.py")]
@@ -167,7 +173,8 @@ STEP = {   # engine command prefix -> what the editor reads while Adzim works (E
     "markers": "Adding markers", "playhead": "Moving the playhead", "color": "Grading the colour", "transitions": "Adding a transition",
 }
 TOOL = {"overlay_render": "Rendering an overlay", "cloud_brief": "Sending a brief to the cloud studio", "cloud_status": "Checking the cloud studio",
-        "download_media": "Downloading media", "keep_image": "Saving an image", "generate_image": "Generating an image",
+        "download_media": "Downloading media", "keep_image": "Saving an image", "generate_image": "Generating a picture", "image_generation": "Generating a picture",
+        "save_image": "Saving the picture",
         "cutout_matte": "Cutting out the subject (beta)", "transcribe": "Listening to the clip (Whisper)", "command_list": "Finding commands", "describe_command": "Reading a command's options",
         "doc_inspect": "Checking the timeline", "project_inspect": "Checking the project", "render_preview": "Looking at the result",
         "render_frame": "Looking at a frame", "Read": "Reading a file", "WebFetch": "Reading a web page"}
@@ -258,7 +265,8 @@ def quiet_job(brain, session):
 def run_claude(prompt, session, images=(), model="", effort="", job=None):
     job = job or quiet_job("claude", session)
     vk_cmd, vk_args = videokraf_server()
-    mcp = {"mcpServers": {"videokraf": {"command": vk_cmd, "args": vk_args, "env": mcp_env()},
+    py, pargs = imaging.server("claude", DIR, picture_folder())   # pictures the editor asks for, made with their ChatGPT plan
+    mcp = {"mcpServers": {"pictures": {"command": py, "args": pargs}, "videokraf": {"command": vk_cmd, "args": vk_args, "env": mcp_env()},
                           "studio": {"command": sys.executable, "args": ["-I", str(HERE / "studio_mcp.py")], "env": mcp_env()}}}
     model = model or os.environ.get("ADZIM_CLAUDE_MODEL", "")   # none: the account's own default (each plan has its own)
     args = [exe("claude"), "-p", prompt, "--output-format", "stream-json", "--verbose",
@@ -266,7 +274,7 @@ def run_claude(prompt, session, images=(), model="", effort="", job=None):
             "--strict-mcp-config", "--mcp-config", json.dumps(mcp),
             # full access, as the editor chose: every tool (shell, files, the web) without asking; only the window's
             # screenshot stays off
-            "--dangerously-skip-permissions", "--disallowedTools", "mcp__videokraf__ui_screenshot",
+            "--dangerously-skip-permissions", "--disallowedTools", "mcp__videokraf__ui_screenshot,mcp__studio__generate_image,mcp__studio__keep_image",   # `pictures` has these
             "--settings", '{"disableAllHooks":true}', "--disable-slash-commands"]
     if session: args += ["--resume", session]
     env = {**os.environ, "MCP_TOOL_TIMEOUT": str(TIMEOUT * 1000)}   # a render can take minutes
@@ -338,6 +346,8 @@ def run_codex(prompt, thread, images=(), model="", effort="", job=None):
            "-c", f'mcp_servers.studio.env={{ ADZIM_DIR = {toml(str(DIR))}, ADZIM_MEDIA_DIR = {toml(MEDIA["dir"])} }}',
            "-c", 'mcp_servers.studio.default_tools_approval_mode="approve"',
            "-c", f'mcp_servers.studio.tool_timeout_sec={TIMEOUT}',
+           "-c", 'mcp_servers.studio.disabled_tools=["generate_image", "keep_image"]',   # ChatGPT makes its own, and `pictures` saves it
+           *imaging.codex_settings(DIR, picture_folder(), 120),
            "-c", 'approval_policy="never"',
            # the web: search and read pages (downloads go through the studio's download_media)
            "-c", 'web_search="live"']
@@ -357,6 +367,7 @@ def run_codex(prompt, thread, images=(), model="", effort="", job=None):
         try: m = json.loads(line)
         except ValueError: continue
         job.seen_session(m.get("thread_id"))
+        if m.get("thread_id"): imaging.note_thread(DIR, m["thread_id"])
         item = m.get("item") or {}
         if m.get("type") == "item.started":
             kind = str(item.get("type", ""))
@@ -643,7 +654,7 @@ def usable_model(brain, model):
 def answer(msgs, brain, sessions, history, last_brain, model="", effort="", job=None, left=None):
     model = usable_model(brain, model)
     if left:   # "continue": the cut-off job, told what was done and the timeline as it is now
-        prompt = jobs.resume_prompt(left, "PremiereAI", "timeline", extra=f"Current state:\n{state()}")
+        prompt = jobs.resume_prompt(left, "PremiereAI", "timeline", extra="\n\n".join(filter(None, (imaging.already(DIR), f"Current state:\n{state()}"))))
         status(f"{NAME} is carrying on ({LABEL[brain]})")
         return finish_answer(prompt, [], brain, sessions, model, effort, job)
     parts = [f"Current state:\n{state()}"]
@@ -857,8 +868,8 @@ def main():
     WORK.mkdir(parents=True, exist_ok=True)
     # the same instructions for both brains (AdzimKraf and Adzim-Ai-V1 stay)
     guide = re.sub(r"\bAdzim\b(?!-Ai)", NAME, (HERE / "ADZIM.md").read_text(encoding="utf-8")) + files_note()
-    for name in ("CLAUDE.md", "AGENTS.md"):
-        (WORK / name).write_text(guide, encoding="utf-8")
+    for name, brain in (("CLAUDE.md", "claude"), ("AGENTS.md", "chatgpt")):
+        (WORK / name).write_text(guide + imaging.guide(brain, "the project's media folder (Images)"), encoding="utf-8")
     shutil.copyfile(HERE / "STUDIO.md", WORK / "STUDIO.md")   # the motion-graphics guide (three.js)
     for old in ("styles", "remotion-guide"):   # Remotion's guides, from before the studio moved to three.js
         shutil.rmtree(WORK / old, ignore_errors=True)
@@ -871,7 +882,7 @@ def main():
         job = CURRENT.get("job")
         if job and not job.done:
             job.cut = "closed"; UNFINISHED.keep(job)
-        OUTCOMES.forget()
+        OUTCOMES.forget(); LOGINS.close(); imaging.collect(DIR, picture_folder())
         save_project(proj, history, sessions)
         log("VideoKraf quit: the project's chat is saved"); os._exit(0)
     signal.signal(signal.SIGTERM, quit_now)
@@ -948,6 +959,7 @@ def main():
         left = UNFINISHED.get()
         going_on = bool(left) and len(msgs) == 1 and not msgs[0].get("files") and jobs.wants_continue(msgs[0]["text"])
         if left and not going_on: UNFINISHED.drop()   # a new request: the cut-off job is left as it is
+        if not going_on: imaging.begin(DIR)
         session = left["session"] if going_on and left.get("brain") == brain and left.get("session") else sessions.get(brain)
         job = Job(brain, LABEL[brain], left["request"] if going_on else "\n".join(m["text"] for m in msgs), session, status, None,
                   before=left if going_on else None)
@@ -982,6 +994,7 @@ def main():
             log(f"error: {e}")
         finally:
             job.finish(); CURRENT["job"] = None
+            reply += imaging.saved_line(imaging.collect(DIR, picture_folder()))
         last_brain = brain; settings["last_brain"] = brain
         history.append({"who": "adzim", "text": reply, "brain": brain, "t": time.time()})
         write_json(DIR / "sessions.json", sessions); write_json(DIR / "history.json", history); write_json(DIR / "settings.json", settings)

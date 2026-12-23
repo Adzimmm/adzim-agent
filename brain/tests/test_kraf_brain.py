@@ -72,7 +72,8 @@ class Outcomes(unittest.TestCase):
         self.start()
 
     def start(self):
-        p = self.p = h.start_main(BRAIN, self.dir, {"FAKE_FINISH": "", "FAKE_WORK_SECS": "120"})
+        p = self.p = h.start_main(BRAIN, self.dir, {"FAKE_FINISH": "", "FAKE_WORK_SECS": "120", "CODEX_HOME": str(self.dir / "codex"),
+                                                  "USERPROFILE": str(self.dir), "HOME": str(self.dir), "FAKE_LOG": str(self.dir / "asked.jsonl")})
         self.addCleanup(lambda: (h_kill(p), p.wait()))
 
     def state(self):
@@ -106,6 +107,19 @@ class Outcomes(unittest.TestCase):
             (self.dir / "stop").write_text("1")
             got = self.until(lambda s: s["outcome"]["id"] > last)["outcome"]; self.assertEqual(got["kind"], "stopped"); last = got["id"]
             self.assertGreater(got["secs"], 0)
+
+    def test_a_generated_picture_reaches_the_editors_folder_and_is_not_made_again(self):
+        (self.dir / "settings.json").write_text(json.dumps({"brain": "chatgpt"}))
+        self.answer("[[picture]] [[say:Siap.]]")
+        there = lambda: sorted(f.name for f in (self.dir / "Adzim" / "EffectAI").glob("*.png"))
+        self.assertEqual(there(), ["Picture.png"]); self.assertIn("Picture.png", self.state()["lines"][-1]["text"])
+        last = self.state()["outcome"]["id"]
+        self.send("[[picture]] and work for long"); self.until(lambda s: "done" in s.get("status", "")); (self.dir / "stop").write_text("1")
+        s = self.until(lambda s: s["outcome"]["id"] > last); self.assertIn("Picture saved", s["lines"][-1]["text"])
+        self.send("continue"); self.until(lambda s: "done" in s.get("status", ""))
+        prompt = json.loads((self.dir / "asked.jsonl").read_text(encoding="utf-8").splitlines()[-1])[-1]
+        self.assertIn("do not generate them again", prompt); self.assertIn(str(self.dir / "Adzim" / "EffectAI"), prompt)
+        for guide, tool in (("CLAUDE.md", "generate_image"), ("AGENTS.md", "save_image")): self.assertIn(tool, (self.dir / "work" / guide).read_text(encoding="utf-8"))
 
     def test_a_brain_that_crashes_in_the_middle_tells_it_failed_when_it_is_back(self):
         self.send("work for long"); self.until(lambda s: "done" in s.get("status", ""))

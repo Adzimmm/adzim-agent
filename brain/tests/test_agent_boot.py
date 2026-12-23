@@ -17,7 +17,7 @@ from pathlib import Path
 import helper
 def main():
     d = Path(os.environ["ADZIM_DIR"])
-    with open(d / "ran.txt", "a") as f: f.write("|".join(["%(version)s", helper.WORD, os.environ["AGENT_APP_DIR"], os.environ["ADZIM_PPID"], str(os.getpid())]) + "\\n")
+    f = d / f"ran-{time.time_ns()}-{os.getpid()}"; f.write_text("|".join(["%(version)s", helper.WORD, os.environ["AGENT_APP_DIR"], os.environ["ADZIM_PPID"], str(os.getpid())])); f.replace(f"{f}.txt")   # a file each: several may start at once
     %(work)s
 if __name__ == "__main__": main()
 '''
@@ -101,8 +101,7 @@ class Case(unittest.TestCase):
         self.fail("it did not happen: " + repr(self.ran()))
 
     def ran(self, folder=None):
-        try: return [l.split("|") for l in ((folder or self.dir) / "ran.txt").read_text().splitlines()]
-        except OSError: return []
+        return [f.read_text().split("|") for f in sorted((folder or self.dir).glob("ran-*.txt"), key=lambda f: int(f.name.split("-")[1]))]
 
     def end(self, p):
         (self.dir / "end").write_text("1")

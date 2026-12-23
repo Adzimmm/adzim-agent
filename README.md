@@ -12,6 +12,8 @@ PhotoAI have panels of their own, and use the brain here.
 | `brain/adzim_otak.py` | PremiereAI's brain. Its guides and tools stay in PremiereAI's repo (`filmcraft-adzim/adzim`). |
 | `brain/agent_jobs.py` | Long jobs, for both brains: the progress line (time and steps), what a job cut off by Stop, the 5-hour limit or the app closing keeps, so that "continue" carries on from where it stopped, and how an answer ended (done, failed, a question, stopped). |
 | `brain/agent_login.py`, `brain/agent_pictures.py` | The sign-ins without a terminal; the pictures and documents attached to a message. |
+| `brain/agent_image.py`, `brain/agent_place.py`, `brain/agent_child.py` | Pictures made through ChatGPT and put into PhotoAI; programs that end together with the brain. |
+| `brain/agent_alert.py`, `brain/agent_tray.py`, `brain/sounds/` | The sounds, the notification, and the timer on the taskbar with the time and the result. |
 | `release/`, `.github/workflows/release-brain.yml` | How the owner signs and releases the brain: [release/RELEASING.md](release/RELEASING.md). |
 
 The apps' build scripts copy all of `brain/` except `tests/` into each app. How the parts fit together is in
