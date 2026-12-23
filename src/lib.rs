@@ -116,6 +116,13 @@ struct Panel {
     menu_open: bool,
     composer_h: f32,
     input_focused: bool,
+    /// The chat box takes the keys when it is next drawn: the panel opened, or a click in it left them with nothing,
+    /// and what is typed next would run the app's shortcuts.
+    want_input: bool,
+    /// Esc was pressed in the chat box: it lets go of the keys when it is next drawn ([`take_escape`]).
+    leave_input: bool,
+    /// The panel was open in the last frame.
+    was_open: bool,
     /// Each brain's login on this computer, from the brain's `login.json` {brain: {"state", "detail", "url"}}: "in",
     /// "out", "waiting", "error" ("" = not known yet), what it says, and the sign-in page while waiting.
     logins: BTreeMap<String, (String, String, String)>,
@@ -491,6 +498,9 @@ impl Panel {
             menu_open: false,
             composer_h: 0.0,
             input_focused: false,
+            want_input: false,
+            leave_input: false,
+            was_open: false,
             logins: BTreeMap::new(),
             login_for: String::new(),
             login_state: String::new(),
@@ -556,7 +566,12 @@ impl Panel {
             // it ended by itself: the end of its log says why (it is started again below)
             let log = std::fs::read(self.dir.join("otak.log")).unwrap_or_default();
             let log = String::from_utf8_lossy(&log);
-            let why = log.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no reason given").trim();
+            let why = log
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("no reason given")
+                .trim();
             self.note = format!("The Agent stopped and is started again: {why}");
         }
         if self.started.is_some_and(|t| t.elapsed().as_secs() < 10) {
@@ -781,6 +796,24 @@ impl Panel {
 
     /// A brain the panel signs in to is not signed in on this computer: the panel shows its login screen (the owner's
     /// app: only for the brain picked).
+    fn keep_escape(&mut self, raw: &mut egui::RawInput) {
+        if !(self.open && self.input_focused) {
+            return;
+        }
+        raw.events.retain(|e| {
+            let escape = matches!(
+                e,
+                egui::Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                }
+            );
+            self.leave_input |= escape;
+            !escape
+        });
+    }
+
     fn needs_login(&self) -> bool {
         !self.login_for.is_empty() && self.brain == self.login_for
     }
@@ -1881,6 +1914,13 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
                     },
                 )
                 .inner;
+            if p.want_input && !egui::Popup::is_any_open(ui.ctx()) {
+                p.want_input = false;
+                r.request_focus();
+            }
+            if std::mem::take(&mut p.leave_input) {
+                r.surrender_focus();
+            }
             p.input_focused = r.has_focus();
             if r.has_focus()
                 && plain
@@ -2151,7 +2191,7 @@ fn window(ctx: &egui::Context, p: &mut Panel) {
         380.0_f32.min(screen.width() - 32.0),
         580.0_f32.min(screen.height() - 120.0).max(300.0),
     );
-    egui::Window::new("Agent")
+    let shown = egui::Window::new("Agent")
         .id(egui::Id::unique("adzim_panel"))
         .title_bar(false)
         .frame(frame)
@@ -2168,6 +2208,24 @@ fn window(ctx: &egui::Context, p: &mut Panel) {
         .show(ctx, |ui| {
             close = contents(ui, p, &t);
         });
+    // A click in the panel is for the Agent: the chat box takes the keys again. One outside is for the app.
+    if let Some(area) = shown.map(|w| w.response.rect) {
+        let clicked = ctx.input(|i| {
+            i.pointer
+                .any_click()
+                .then(|| i.pointer.interact_pos())
+                .flatten()
+        });
+        if let Some(at) = clicked {
+            p.want_input = area.contains(at) && !ctx.text_edit_focused();
+        }
+    }
+    if !p.was_open {
+        p.want_input = true; // just opened: ready to type in
+    }
+    if p.want_input && !p.needs_login() && !egui::Popup::is_any_open(ctx) {
+        ctx.request_repaint();
+    }
     if close {
         p.open = false;
         p.menu_open = false;
@@ -2180,9 +2238,24 @@ fn window(ctx: &egui::Context, p: &mut Panel) {
 /// The window whose files, dragged in, were over the open panel in the last frame.
 static DROP_OVER: Mutex<Option<egui::ViewportId>> = Mutex::new(None);
 
+/// Esc in the chat box only leaves the chat box. egui drops the focus before the app looks at the key, so the app
+/// would take the same press for its own Esc (deselect, stop a tool): it is taken out of the window's raw input.
+/// [`take_drop`] calls this; an app that does not call that one calls this.
+pub fn take_escape(raw: &mut egui::RawInput) {
+    if raw.viewport_id != egui::ViewportId::ROOT {
+        return;
+    }
+    if let Ok(mut guard) = PANEL.lock()
+        && let Some(p) = guard.as_mut()
+    {
+        p.keep_escape(raw);
+    }
+}
+
 /// Files dropped on the open panel are its references only: taken out of the window's raw input before the editor
 /// would open them. Returns whether it took them.
 pub fn take_drop(raw: &mut egui::RawInput) -> bool {
+    take_escape(raw);
     if raw.dropped_files.is_empty()
         || DROP_OVER.lock().ok().and_then(|o| *o) != Some(raw.viewport_id)
     {
@@ -2238,6 +2311,7 @@ pub fn show(ctx: &egui::Context, app: &'static str) {
             *over = None;
         }
     }
+    p.was_open = p.open;
     let busy = p.busy || !p.pending.is_empty();
     let t = Tokens::of(&ctx.global_style().visuals);
     egui::Area::new(egui::Id::unique("adzim_button"))
@@ -2280,6 +2354,84 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    /// One frame of the panel over an app, with `events`.
+    fn frame(ctx: &egui::Context, p: &mut Panel, events: Vec<egui::Event>) {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(1200.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        p.keep_escape(&mut raw);
+        let mut out = ctx.run_ui(raw, |ui| {
+            let escape = ui.input(|i| i.key_pressed(Key::Escape));
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique("app-escape"), escape));
+            window(ui.ctx(), p);
+            p.was_open = p.open;
+        });
+        out.textures_delta.clear(); // nothing is painted here
+    }
+
+    fn click(ctx: &egui::Context, p: &mut Panel, pos: egui::Pos2) {
+        frame(ctx, p, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Primary;
+            frame(
+                ctx,
+                p,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        for _ in 0..3 {
+            frame(ctx, p, Vec::new());
+        }
+    }
+
+    /// What is typed after opening the panel, or after a click in it, is a message, not the app's shortcuts.
+    #[test]
+    fn the_chat_box_has_the_keys_once_the_panel_is_open_or_clicked() {
+        let ctx = egui::Context::default();
+        let mut p = Panel::new_in("Test", folder("typing"));
+        p.open = true;
+        for _ in 0..4 {
+            frame(&ctx, &mut p, Vec::new());
+        }
+        assert!(p.input_focused && ctx.text_edit_focused(), "opened");
+        frame(&ctx, &mut p, vec![egui::Event::Text("hai".into())]);
+        assert_eq!(p.input, "hai");
+        // outside: the app has the keys
+        click(&ctx, &mut p, egui::pos2(100.0, 100.0));
+        assert!(!p.input_focused && !ctx.text_edit_focused(), "outside");
+        // the conversation, above the chat box
+        let area = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("adzim_panel")))
+            .expect("the panel");
+        click(&ctx, &mut p, area.center());
+        assert!(p.input_focused && ctx.text_edit_focused(), "clicked");
+        // Esc leaves the box and is not the app's; the next one is
+        let app_got = || ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("app-escape")));
+        let escape = || {
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        frame(&ctx, &mut p, escape());
+        assert_eq!((app_got(), p.input_focused), (Some(false), false));
+        frame(&ctx, &mut p, escape());
+        assert_eq!(app_got(), Some(true));
     }
 
     #[test]
