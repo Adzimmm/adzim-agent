@@ -145,9 +145,14 @@ struct Build {
 fn resource(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    let mac = dir.parent().map(|c| c.join("Resources/adzim").join(name));
-    std::iter::once(dir.join("adzim").join(name))
-        .chain(mac)
+    let res = dir.parent().map(|c| c.join("Resources"));
+    // "agent" in ScriptAI
+    let places = ["adzim", "agent"].into_iter();
+    places
+        .flat_map(|f| {
+            std::iter::once(dir.join(f).join(name))
+                .chain(res.as_ref().map(|r| r.join(f).join(name)))
+        })
         .find(|f| f.is_file())
 }
 
@@ -249,6 +254,7 @@ fn what(app: &str) -> &'static str {
         "WordAI" => "document",
         "EffectAI" => "composition",
         "GridAI" => "sheet",
+        "ScriptAI" => "script",
         _ => "document",
     }
 }
@@ -292,11 +298,39 @@ fn suggestions(app: &str) -> &'static [&'static str] {
             "Fill A1:A10 with 1 to 10",
             "Make a chart",
         ],
+        "ScriptAI" => &[
+            "Write the next scene",
+            "Make the dialogue sharper",
+            "Find plot holes",
+            "Summarise every scene",
+        ],
         _ => &[],
     }
 }
 
+/// What an app without a launcher of its own (ScriptAI) tells the panel before it is first drawn.
+pub struct Host {
+    /// The Agent's folder for this window.
+    pub dir: PathBuf,
+    /// The program that is the app's MCP server.
+    pub cli: PathBuf,
+    /// Where finished files go.
+    pub out: PathBuf,
+    /// PATH for the brain: an app opened from Finder has only the system's folders.
+    pub path: std::ffi::OsString,
+}
+
+static HOST: std::sync::OnceLock<Host> = std::sync::OnceLock::new();
+
+/// Call once, before `show`.
+pub fn set_host(h: Host) {
+    let _ = HOST.set(h);
+}
+
 fn data_dir(app: &str) -> PathBuf {
+    if let Some(h) = HOST.get() {
+        return h.dir.clone();
+    }
     // the launcher's choice wins
     if let Some(d) = std::env::var_os("ADZIM_DIR")
         .map(PathBuf::from)
@@ -538,7 +572,7 @@ impl Panel {
         self.started = Some(Instant::now());
         let Some(script) = brain_script() else {
             self.note = format!(
-                "{}'s Agent brain is missing (Resources/adzim/kraf_otak.py)",
+                "{}'s Agent brain is missing (kraf_otak.py)",
                 display(self.app)
             );
             return;
@@ -548,6 +582,11 @@ impl Panel {
         cmd.env("ADZIM_DIR", &self.dir)
             .env("ADZIM_APP", self.app)
             .env("ADZIM_PPID", std::process::id().to_string());
+        if let Some(h) = HOST.get() {
+            cmd.env("ADZIM_CLI", &h.cli)
+                .env("ADZIM_OUT", &h.out)
+                .env("PATH", &h.path);
+        }
         cmd.stdin(std::process::Stdio::null());
         no_window(&mut cmd);
         if let Some(log) = log {
@@ -1621,7 +1660,7 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(4.0);
-                    let out = if cfg!(windows) { format!("%USERPROFILE%\\Adzim\\{}", display(p.app)) } else { format!("~/Adzim/{}", display(p.app)) };
+                    let out = if let Some(h) = HOST.get() { h.out.display().to_string() } else if cfg!(windows) { format!("%USERPROFILE%\\Adzim\\{}", display(p.app)) } else { format!("~/Adzim/{}", display(p.app)) };
                     ui.label(
                         RichText::new(format!("{} edits what {} has open. Finished files go to {out}.", bot_name(), display(p.app)))
                             .font(font(11.0))

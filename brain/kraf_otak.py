@@ -49,6 +49,10 @@ APPS = {
     # (GRIDCRAFT_PROFILE_DIR from the launcher); ADZIM_DIR tells it the Agent panel lets it in
     "GridAI": {"name": "GridAI", "key": "gridcraft", "cli": "gridcraft-cli", "what": "workbook", "token": "",
                "args": lambda p: ["mcp"], "pass": ("GRIDCRAFT_PROFILE_DIR", "ADZIM_DIR")},
+    # ScriptAI is its own MCP server; ADZIM_DIR holds the open window's connection.json. "limited": scripts come from
+    # other people and may carry instructions, so the brain gets the script's tools, attached files and web search only
+    "ScriptAI": {"name": "ScriptAI", "key": "scriptai", "cli": "ScriptAI", "what": "script", "token": "",
+                 "args": lambda p: ["--mcp"], "pass": ("ADZIM_DIR",), "limited": True},
 }
 _raw = os.environ.get("ADZIM_APP", "FotoKraf")
 APP = next((k for k, v in APPS.items() if _raw in (k, v["name"])), _raw)   # the internal name
@@ -62,7 +66,7 @@ DEFAULT_BRAIN = "claude"
 # the brains the panel signs in to itself (no terminal, Log in / Sign out in its menu): both, in every build
 LOGIN_BRAINS = ("claude", "chatgpt")
 WORK = DIR / "work"
-OUT = Path.home() / "Adzim" / NAME           # where finished files go
+OUT = Path(os.environ.get("ADZIM_OUT") or Path.home() / "Adzim" / NAME)   # where finished files go
 PORT = os.environ.get("ADZIM_CTL_PORT", "")
 PPID = int(os.environ.get("ADZIM_PPID") or os.getppid())
 TIMEOUT = jobs.LIMIT                         # one message at most this long (5 hours; "continue" gives it 5 more)
@@ -233,6 +237,15 @@ def quiet_job(brain, session):
     return Job(brain, LABEL[brain], "", session)
 
 
+def claude_access(files):
+    """what Claude may use without asking"""
+    if not A.get("limited"):   # full access, as the editor chose: every tool (shell, files, the web) without asking
+        return ["--dangerously-skip-permissions", "--add-dir", str(Path.home())]
+    read = [f"Read(//{Path(f).resolve().as_posix().lstrip('/')})" for f in files if not set("(),") & set(str(f))]
+    return ["--tools", "Read,WebSearch", "--setting-sources", "project", "--permission-mode", "dontAsk",
+            "--allowedTools", ",".join([f"mcp__{A['key']}", "WebSearch", *read])]
+
+
 def run_claude(prompt, session, images=(), model="", effort="", job=None):
     job = job or quiet_job("claude", session)
     mcp = {"mcpServers": {A["key"]: {"command": CLI, "args": A["args"](PORT), "env": mcp_env()}}}
@@ -240,9 +253,7 @@ def run_claude(prompt, session, images=(), model="", effort="", job=None):
     args = [exe("claude"), "-p", prompt, "--output-format", "stream-json", "--verbose",
             *(["--model", model] if model else []), *(["--effort", effort] if effort else []),
             "--strict-mcp-config", "--mcp-config", json.dumps(mcp),
-            # full access, as the editor chose: every tool (shell, files, the web) without asking
-            "--dangerously-skip-permissions",
-            "--add-dir", str(Path.home()),
+            *claude_access(CURRENT.get("files") or []),
             "--settings", '{"disableAllHooks":true}', "--disable-slash-commands"]
     if session: args += ["--resume", session]
     env = {**os.environ, "MCP_TOOL_TIMEOUT": str(TIMEOUT * 1000)}
@@ -281,6 +292,24 @@ def run_claude(prompt, session, images=(), model="", effort="", job=None):
     return text, job.session, usage
 
 
+# Codex's own tools an app with "limited" goes without
+CODEX_OFF = ("shell_tool","unified_exec","code_mode_host","view_image","image_generation","apps","plugins","remote_plugin","browser_use","browser_use_external","in_app_browser","in_app_local_automation","computer_use","multi_agent","hooks","memories","goals","sleep_tool","tool_suggest","skill_search","skill_mcp_dependency_install","shell_snapshot","workspace_dependencies","auth_elicitation")
+
+
+def read_guide():
+    try: return (HERE / f"{APP.upper()}.md").read_text(encoding="utf-8")
+    except OSError: return ""
+
+
+def codex_limits():
+    """no shell, no files, no plugins: the app's MCP tools and web search are what is left"""
+    sets = ['default_permissions="script"', 'permissions.script={filesystem={":root"="deny"},network={enabled=false}}',
+            # the guide goes in here: Codex may not read AGENTS.md either
+            "project_doc_max_bytes=0", f"developer_instructions={toml(read_guide())}",
+            'web_search="live"', *(f"features.{f}=false" for f in CODEX_OFF)]
+    return [a for x in sets for a in ("-c", x)]
+
+
 def run_codex(prompt, thread, images=(), model="", effort="", job=None):
     job = job or quiet_job("chatgpt", thread)
     out = tempfile.NamedTemporaryFile(prefix="adzim-", suffix=".txt", delete=False).name
@@ -296,7 +325,8 @@ def run_codex(prompt, thread, images=(), model="", effort="", job=None):
     if effort: cfg += ["-c", f'model_reasoning_effort="{effort}"']
     pics = [a for i in images for a in ("-i", str(i))]
     # full access, as the editor chose: shell commands and files anywhere, with no sandbox and no approvals
-    base = [exe("codex"), "exec", "--json", "--ignore-user-config", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
+    base = [exe("codex"), "exec", "--json", "--ignore-user-config", "--skip-git-repo-check",
+            *(codex_limits() if A.get("limited") else ["--dangerously-bypass-approvals-and-sandbox"]),
             "-C", str(WORK), "-o", out, *cfg, *pics]
     args = base + (["resume", thread, prompt] if thread else [prompt])
     p = subprocess.Popen(args, cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -578,6 +608,11 @@ def parent_alive():
 
 
 def files_note():
+    if A.get("limited"): return ""
+    return full_files_note()
+
+
+def full_files_note():
     """the guide's part on files: the editor gave both brains full access to this computer"""
     drives = [f"{d}:" for d in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if WIN and os.path.isdir(f"{d}:\\")] or ["/"]
     return ("\n\n## Files on this computer\n"
@@ -635,6 +670,7 @@ def main():
         model, effort = pick("model"), pick("effort")
         CHAT.set(busy=True, status=f"Thinking ({LABEL[brain]}{' · ' + model if model else ''})")
         prompt, images = prompt_for(msgs, brain, last_brain)
+        CURRENT["files"] = [f for m in msgs for f in m.get("files") or []]
         asked = "\n\n".join((m.get("text") or "").strip() for m in msgs).strip()
         left = UNFINISHED.get()
         session = sessions.get(brain)
