@@ -116,6 +116,8 @@ struct Panel {
     menu_open: bool,
     composer_h: f32,
     input_focused: bool,
+    /// Put the keyboard in the chat box when it is next drawn (`compose`).
+    to_input: bool,
     /// Each brain's login on this computer, from the brain's `login.json` {brain: {"state", "detail", "url"}}: "in",
     /// "out", "waiting", "error" ("" = not known yet), what it says, and the sign-in page while waiting.
     logins: BTreeMap<String, (String, String, String)>,
@@ -438,11 +440,12 @@ fn brain_command(script: &std::path::Path) -> std::process::Command {
             return c;
         }
         let mut c = std::process::Command::new("python");
-        c.arg("-I").arg(script);
+        // -B: nothing is written beside the brain, which is inside the signed app
+        c.args(["-I", "-B"]).arg(script);
         return c;
     }
     let mut c = std::process::Command::new("python3");
-    c.arg("-I").arg(script);
+    c.args(["-I", "-B"]).arg(script);
     c
 }
 
@@ -504,6 +507,7 @@ impl Panel {
             menu_open: false,
             composer_h: 0.0,
             input_focused: false,
+            to_input: false,
             logins: BTreeMap::new(),
             login_for: String::new(),
             login_state: String::new(),
@@ -579,7 +583,8 @@ impl Panel {
         };
         let log = std::fs::File::create(self.dir.join("otak.log")).ok();
         let mut cmd = brain_command(&script);
-        cmd.env("ADZIM_DIR", &self.dir)
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("ADZIM_DIR", &self.dir)
             .env("ADZIM_APP", self.app)
             .env("ADZIM_PPID", std::process::id().to_string());
         if let Some(h) = HOST.get() {
@@ -1230,7 +1235,7 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
         .collect();
     let seg_w: f32 = seg.iter().map(|(_, _, g)| g.size().x + 20.0).sum();
     let close_w = 26.0;
-    let stacked = width < seg_w + close_w + 170.0;
+    let stacked = width < seg_w + close_w + 200.0;
     let (block, _) = ui.allocate_exact_size(
         vec2(width, if stacked { 76.0 } else { 44.0 }),
         Sense::hover(),
@@ -1259,7 +1264,11 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
     );
     let close_resp = ui
         .interact(close_r, ui.scope_id().with("adzim-close"), Sense::click())
-        .on_hover_text(format!("Close ({SHORTCUT})"));
+        .on_hover_text(if HOST.get().is_some() {
+            "Close".to_owned()
+        } else {
+            format!("Close ({SHORTCUT})")
+        });
     {
         let c = if close_resp.hovered() {
             t.text
@@ -1886,6 +1895,14 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
                     },
                 )
                 .inner;
+            if std::mem::take(&mut p.to_input) {
+                r.request_focus();
+                let mut s = egui::TextEdit::load_state(ui.ctx(), r.id).unwrap_or_default();
+                let end = egui::text::CCursor::new(p.input.chars().count());
+                s.cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                s.store(ui.ctx(), r.id);
+            }
             p.input_focused = r.has_focus();
             if r.has_focus()
                 && plain
@@ -2219,6 +2236,70 @@ pub fn typing() -> bool {
         .ok()
         .and_then(|g| g.as_ref().map(|p| p.open && p.input_focused))
         .unwrap_or(false)
+}
+
+/// Puts words in the chat box, ready to be sent or changed, and the keyboard after them. Empty: only the keyboard.
+pub fn compose(app: &'static str, text: &str) {
+    if let Ok(mut guard) = PANEL.lock() {
+        let p = guard.get_or_insert_with(|| Panel::new(app));
+        if !text.is_empty() {
+            p.input = text.to_owned();
+        }
+        p.to_input = true;
+    }
+}
+
+/// The panel as a part of the app's own window (ScriptAI), with no robot button. True when its close was pressed.
+pub fn docked(ui: &mut egui::Ui, app: &'static str) -> bool {
+    let Ok(mut guard) = PANEL.lock() else {
+        return false;
+    };
+    let p = guard.get_or_insert_with(|| Panel::new(app));
+    p.open = true;
+    p.poll(false);
+    p.ensure_brain();
+    let t = Tokens::of(&ui.ctx().global_style().visuals);
+    // in a child of its own, so what is said in the chat never widens the app's panel
+    let room = ui.available_rect_before_wrap();
+    let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(room));
+    inside.set_clip_rect(room.expand(6.0).intersect(ui.clip_rect()));
+    let close = contents(&mut inside, p, &t);
+    ui.allocate_rect(room, Sense::hover());
+    if close {
+        hide(p);
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs_f32(POLL_SECS));
+    close
+}
+
+/// Stops the work going on and starts a new conversation: the old one is not sent again.
+pub fn forget(app: &'static str) {
+    if let Ok(mut guard) = PANEL.lock() {
+        let p = guard.get_or_insert_with(|| Panel::new(app));
+        p.flag("stop");
+        p.flag("clear");
+        p.pending.clear();
+    }
+}
+
+/// The docked panel is not drawn in this frame: drops and keys are the app's again.
+pub fn undocked() {
+    if let Ok(mut guard) = PANEL.lock()
+        && let Some(p) = guard.as_mut()
+        && p.open
+    {
+        hide(p);
+    }
+}
+
+fn hide(p: &mut Panel) {
+    p.open = false;
+    p.menu_open = false;
+    p.input_focused = false;
+    if let Ok(mut over) = DROP_OVER.lock() {
+        *over = None;
+    }
 }
 
 /// Draws the robot button and, when open, the panel. Call once per frame, after the app's own interface.

@@ -84,7 +84,20 @@ def exe(name):
     """a tool's full path (the app's own tools\\ folder is first on PATH; codex.cmd from npm on Windows; Claude
     Code's own installer puts claude in ~/.local/bin, which may not be on the app's PATH)"""
     local = Path.home() / ".local/bin" / (name + (".exe" if WIN else ""))
-    return shutil.which(name) or (str(local) if local.exists() else name)
+    return real(name, shutil.which(name) or (str(local) if local.exists() else name))
+
+
+def real(name, path):
+    """npm on Windows puts a .cmd in its folder; cmd.exe cuts a command at its first new line, so the program itself is
+    looked for (never one for another kind of processor)"""
+    if not path.lower().endswith((".cmd", ".bat")): return path
+    maker = Path(path).parent / "node_modules" / ("@anthropic-ai" if name == "claude" else "@openai")
+    arm = "arm" in os.environ.get("PROCESSOR_ARCHITECTURE", "").lower()
+    other = ("x86_64", "x64") if arm else ("aarch64", "arm64")
+    found = [p for p in maker.rglob(f"{name}.exe") if not any(o in str(p.relative_to(maker)).lower() for o in other)]
+    if found: return str(found[0])
+    if A.get("limited"): raise FileNotFoundError(name)   # its limits would be cut off too
+    return path
 
 
 def toml(v):
@@ -237,13 +250,12 @@ def quiet_job(brain, session):
     return Job(brain, LABEL[brain], "", session)
 
 
-def claude_access(files):
+def claude_access():
     """what Claude may use without asking"""
     if not A.get("limited"):   # full access, as the editor chose: every tool (shell, files, the web) without asking
         return ["--dangerously-skip-permissions", "--add-dir", str(Path.home())]
-    read = [f"Read(//{Path(f).resolve().as_posix().lstrip('/')})" for f in files if not set("(),") & set(str(f))]
     return ["--tools", "Read,WebSearch", "--setting-sources", "project", "--permission-mode", "dontAsk",
-            "--allowedTools", ",".join([f"mcp__{A['key']}", "WebSearch", *read])]
+            "--allowedTools", ",".join([f"mcp__{A['key']}", "WebSearch", "Read(./attached/**)"])]
 
 
 def run_claude(prompt, session, images=(), model="", effort="", job=None):
@@ -253,7 +265,7 @@ def run_claude(prompt, session, images=(), model="", effort="", job=None):
     args = [exe("claude"), "-p", prompt, "--output-format", "stream-json", "--verbose",
             *(["--model", model] if model else []), *(["--effort", effort] if effort else []),
             "--strict-mcp-config", "--mcp-config", json.dumps(mcp),
-            *claude_access(CURRENT.get("files") or []),
+            *claude_access(),
             "--settings", '{"disableAllHooks":true}', "--disable-slash-commands"]
     if session: args += ["--resume", session]
     env = {**os.environ, "MCP_TOOL_TIMEOUT": str(TIMEOUT * 1000)}
@@ -293,7 +305,7 @@ def run_claude(prompt, session, images=(), model="", effort="", job=None):
 
 
 # Codex's own tools an app with "limited" goes without
-CODEX_OFF = ("shell_tool","unified_exec","code_mode_host","view_image","image_generation","apps","plugins","remote_plugin","browser_use","browser_use_external","in_app_browser","in_app_local_automation","computer_use","multi_agent","hooks","memories","goals","sleep_tool","tool_suggest","skill_search","skill_mcp_dependency_install","shell_snapshot","workspace_dependencies","auth_elicitation")
+CODEX_OFF = ("shell_tool","unified_exec","view_image","image_generation","apps","plugins","remote_plugin","browser_use","browser_use_external","in_app_browser","in_app_local_automation","computer_use","multi_agent","hooks","memories","goals","sleep_tool","tool_suggest","skill_search","skill_mcp_dependency_install","shell_snapshot","workspace_dependencies","auth_elicitation")
 
 
 def read_guide():
@@ -307,7 +319,7 @@ def codex_limits():
             # the guide goes in here: Codex may not read AGENTS.md either
             "project_doc_max_bytes=0", f"developer_instructions={toml(read_guide())}",
             'web_search="live"', *(f"features.{f}=false" for f in CODEX_OFF)]
-    return [a for x in sets for a in ("-c", x)]
+    return ["--strict-config", "--ignore-rules", *(a for x in sets for a in ("-c", x))]
 
 
 def run_codex(prompt, thread, images=(), model="", effort="", job=None):
@@ -325,9 +337,9 @@ def run_codex(prompt, thread, images=(), model="", effort="", job=None):
     if effort: cfg += ["-c", f'model_reasoning_effort="{effort}"']
     pics = [a for i in images for a in ("-i", str(i))]
     # full access, as the editor chose: shell commands and files anywhere, with no sandbox and no approvals
-    base = [exe("codex"), "exec", "--json", "--ignore-user-config", "--skip-git-repo-check",
+    base = [exe("codex"), "exec", "--json", "--ignore-user-config", "--skip-git-repo-check", *pics,   # not last: -i takes every word after it
             *(codex_limits() if A.get("limited") else ["--dangerously-bypass-approvals-and-sandbox"]),
-            "-C", str(WORK), "-o", out, *cfg, *pics]
+            "-C", str(WORK), "-o", out, *cfg]
     args = base + (["resume", thread, prompt] if thread else [prompt])
     p = subprocess.Popen(args, cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          encoding="utf-8", errors="replace", **NO_WINDOW)
@@ -406,6 +418,19 @@ def refresh_usage(brain, sessions):
     CHAT.set(busy=False, status="")
 
 
+def plain_error(e):
+    """the sentence inside an error that comes as JSON"""
+    text = str(e)
+    for _ in range(3):   # the message may be JSON itself
+        try: m = json.loads(text)
+        except ValueError: break
+        if not isinstance(m, dict): break
+        inner = m.get("error") if isinstance(m.get("error"), dict) else m
+        if not isinstance(inner.get("message"), str): break
+        text = inner["message"]
+    return text
+
+
 def usage_flag(sessions):
     """the panel's Refresh: a flag file naming the brain"""
     f = DIR / "usage_refresh"
@@ -414,17 +439,36 @@ def usage_flag(sessions):
         if brain in BRAINS: refresh_usage(brain, sessions)
 
 
+def attach(f):
+    """a copy with a plain name in the brain's own folder, which is all a "limited" app's brain may read"""
+    src, folder = Path(f), WORK / "attached"
+    folder.mkdir(parents=True, exist_ok=True)
+    plain = lambda t: "".join(c if c.isalnum() or c in "-_" else "-" for c in t)
+    stem, end, n = plain(src.stem)[:80] or "file", plain(src.suffix[1:]), 1
+    while True:
+        to = folder / (stem + (f"-{n}" if n > 1 else "") + (f".{end}" if end else ""))
+        if not to.exists(): break
+        n += 1
+    try: shutil.copyfile(src, to)
+    except OSError as e: log(f"attachment: {e}")
+    return str(to)
+
+
+def drop_attached(): shutil.rmtree(WORK / "attached", ignore_errors=True)
+
+
 IMAGES = {"jpg", "jpeg", "png", "gif", "webp", "tif", "tiff", "bmp"}
 
 
 def prompt_for(msgs, brain, last_brain):
-    parts = [f"{NAME} (the editor's app). Editor's home: {Path.home()}. Finished files go in {OUT}."]
+    parts = [] if A.get("limited") else [f"{NAME} (the editor's app). Editor's home: {Path.home()}. Finished files go in {OUT}."]
     if last_brain and last_brain != brain:
         earlier = [l for l in CHAT.lines if l.get("who") in ("me", "adzim")][-CONTEXT_LINES - len(msgs):-len(msgs) or None]
         if earlier:
             parts.append("(The conversation so far, with the other brain:)\n" +
                          "\n".join(f"{'Editor' if l['who'] == 'me' else 'Agent'}: {l['text']}" for l in earlier))
     files = [f for m in msgs for f in m.get("files") or []]
+    if A.get("limited"): files = [attach(f) for f in files]
     if files: parts.append("Attached files (on this computer):\n" + "\n".join(f"- {f}" for f in files))
     parts.append("\n\n".join(m.get("text") or "" for m in msgs))
     images = [f for f in files if f.rsplit(".", 1)[-1].lower() in IMAGES and Path(f).is_file()]
@@ -629,6 +673,7 @@ def main():
     text = (guide.read_text(encoding="utf-8") if guide.is_file() else "") + files_note()
     for name in ("CLAUDE.md", "AGENTS.md"): (WORK / name).write_text(text, encoding="utf-8")
     CHAT = Chat()
+    if A.get("limited"): drop_attached()
     threading.Thread(target=PAPAN.tick, daemon=True).start()
     import atexit; atexit.register(PAPAN.stopped)
     def quit_now(*_):   # launchd ends the brain together with the app: the chat goes with them, a running job is kept
@@ -655,6 +700,7 @@ def main():
             (DIR / "clear").unlink(missing_ok=True)
             sessions = {}; write_json(DIR / "sessions.json", sessions); UNFINISHED.drop()
             CHAT.lines = []; CHAT.set(busy=False, status="")
+            if A.get("limited"): drop_attached()
         (DIR / "stop").unlink(missing_ok=True)       # a Stop pressed while idle means nothing
         login_flags()
         usage_flag(sessions)
@@ -670,7 +716,6 @@ def main():
         model, effort = pick("model"), pick("effort")
         CHAT.set(busy=True, status=f"Thinking ({LABEL[brain]}{' · ' + model if model else ''})")
         prompt, images = prompt_for(msgs, brain, last_brain)
-        CURRENT["files"] = [f for m in msgs for f in m.get("files") or []]
         asked = "\n\n".join((m.get("text") or "").strip() for m in msgs).strip()
         left = UNFINISHED.get()
         session = sessions.get(brain)
@@ -720,9 +765,9 @@ def main():
             elif job.steps:
                 # it failed part way (a lost connection): what it did is kept, and "continue" goes on with it
                 job.cut = "error"; rec = UNFINISHED.keep(job)
-                CHAT.add("note", f"{LABEL[brain]} stopped: {e}\n\n" + jobs.cut_note(rec, NAME))
+                CHAT.add("note", f"{LABEL[brain]} stopped: {plain_error(e)}\n\n" + jobs.cut_note(rec, NAME))
             else:
-                CHAT.add("note", f"{LABEL[brain]} stopped: {e}")
+                CHAT.add("note", f"{LABEL[brain]} stopped: {plain_error(e)}")
         finally:
             job.finish(); CURRENT["job"] = None
         CHAT.set(busy=False, status="")
