@@ -1453,7 +1453,7 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
                 *id,
                 *l,
                 ui.painter()
-                    .layout_no_wrap((*l).to_string(), font(11.5), Color32::WHITE),
+                    .layout_no_wrap((*l).to_string(), font(11.5), Color32::PLACEHOLDER),
             )
         })
         .collect();
