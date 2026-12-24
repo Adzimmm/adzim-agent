@@ -6,21 +6,29 @@ editor's messages from files in ADZIM_DIR, asks the brain picked in the panel ("
 Codex CLI, both with the editor's own logins, no API keys) and writes the chat back:
 
   ADZIM_DIR/inbox/<id>.json   the panel's messages {"id", "text", "files", "t"}; taken and deleted here
-  ADZIM_DIR/state.json        {"lines": [{"who", "text", "id"?}], "busy", "status"}; written here only
+  ADZIM_DIR/state.json        {"lines": [{"who", "text", "id"?}], "busy", "status", "outcome"?}; written here only;
+                              outcome = how the last answer ended (agent_jobs.Outcomes), written with its busy: false
   ADZIM_DIR/settings.json     {"brain"}; written by the panel
   ADZIM_DIR/stop, clear       present once: stop the answer being made / start a new conversation
   ADZIM_DIR/sessions.json     the brains' sessions, so a conversation goes on after a restart
   ADZIM_DIR/unfinished.json   a job cut off (Stop, the time limit, the app closing): "continue" goes on with it
 
-Both brains get the app's guide (<APP>.md beside this file, as CLAUDE.md / AGENTS.md in their work folder) and one
+agent_boot.py starts it, from the app's own folder or from the copy the apps share; the app's files (its guide, its CLI)
+are in AGENT_APP_DIR.
+
+Both brains get the app's guide (<APP>.md there, as CLAUDE.md / AGENTS.md in their work folder) and one
 tool: the app's own MCP server (its CLI bridged to the control channel the launcher opened: ADZIM_CTL_PORT, and the
 token in the app's environment, which this program inherits)."""
 import json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))   # agent_jobs.py, beside this file (python -I leaves it out)
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # agent_jobs.py, agent_login.py and agent_pictures.py, beside this file (python -I leaves it out)
 import agent_jobs as jobs
 from agent_jobs import Cut, Job
+from agent_login import Logins, exe as tool_path, sign_in_ended
+import agent_pictures as pictures
+import agent_image as imaging
+import agent_place as placing
 
 # the log (this program's stdout, a file) in UTF-8, not the PC's code page (cp1252 on Windows): a message or an answer
 # with a character cp1252 lacks (an emoji, most scripts) would otherwise stop the brain when it is logged
@@ -58,13 +66,11 @@ _raw = os.environ.get("ADZIM_APP", "FotoKraf")
 APP = next((k for k, v in APPS.items() if _raw in (k, v["name"])), _raw)   # the internal name
 NAME = APPS[APP]["name"]                                                  # the name the editor sees
 DIR = Path(os.environ.get("ADZIM_DIR") or Path.home() / "Library/Application Support" / APP / "adzim")
-HERE = Path(__file__).resolve().parent
+HERE = Path(os.environ.get("AGENT_APP_DIR") or Path(__file__).resolve().parent)   # the app's `adzim` folder, not this file's
 MACOS = HERE.parent.parent / "MacOS"
 WIN = os.name == "nt"
 BRAINS = ("claude", "chatgpt")
 DEFAULT_BRAIN = "claude"
-# the brains the panel signs in to itself (no terminal, Log in / Sign out in its menu): both, in every build
-LOGIN_BRAINS = ("claude", "chatgpt")
 WORK = DIR / "work"
 OUT = Path(os.environ.get("ADZIM_OUT") or Path.home() / "Adzim" / NAME)   # where finished files go
 PORT = os.environ.get("ADZIM_CTL_PORT", "")
@@ -76,15 +82,13 @@ LABEL = {"claude": "Claude", "chatgpt": "ChatGPT"}
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}   # CREATE_NO_WINDOW: no console flashing up
 
 A = APPS[APP]
-# the app's CLI: beside the app in Contents/MacOS, or (Windows) <app>\adzim\<cli>.exe beside this file
+# the app's CLI: beside the app in Contents/MacOS, or (Windows) <app>\adzim\<cli>.exe
 CLI = os.environ.get("ADZIM_CLI") or str(HERE / f"{A['cli']}.exe" if WIN else MACOS / A["cli"])
 
 
 def exe(name):
-    """a tool's full path (the app's own tools\\ folder is first on PATH; codex.cmd from npm on Windows; Claude
-    Code's own installer puts claude in ~/.local/bin, which may not be on the app's PATH)"""
-    local = Path.home() / ".local/bin" / (name + (".exe" if WIN else ""))
-    return real(name, shutil.which(name) or (str(local) if local.exists() else name))
+    """a tool's full path; for an app whose brain is limited never a .cmd (its limits would be cut off)"""
+    return real(name, tool_path(name))
 
 
 def real(name, path):
@@ -116,19 +120,20 @@ def read_json(path, default):
 def write_json(path, value):
     tmp = Path(str(path) + ".tmp")
     tmp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    jobs.put(tmp, path)
 
 
 class Chat:
     def __init__(self):
         st = read_json(DIR / "state.json", {})
         self.lines = st.get("lines") or []
-        self.busy, self.status = False, ""
+        self.busy, self.status, self.outcome = False, "", None
         self.save()
 
     def save(self):
         self.lines = self.lines[-MAX_LINES:]
-        write_json(DIR / "state.json", {"lines": self.lines, "busy": self.busy, "status": self.status})
+        write_json(DIR / "state.json", {"lines": self.lines, "busy": self.busy, "status": self.status,
+                                        **({"outcome": self.outcome} if self.outcome else {})})
 
     def add(self, who, text, mid=None, files=None):
         line = {"who": who, "text": text}
@@ -137,7 +142,8 @@ class Chat:
         self.lines.append(line)
         self.save()
 
-    def set(self, busy=None, status=None):
+    def set(self, busy=None, status=None, outcome=None):
+        if outcome is not None: self.outcome = outcome
         if busy is not None: self.busy = busy
         if status is not None: self.status = status
         self.save()
@@ -146,6 +152,7 @@ class Chat:
 CHAT = None
 CURRENT = {"proc": None, "job": None}
 UNFINISHED = jobs.Unfinished(DIR)
+OUTCOMES = jobs.Outcomes(DIR, PPID)
 
 
 # ---------------------------------------------------------------- the status board in the menu bar, as Ai.man's
@@ -220,8 +227,16 @@ def mcp_env():
     return env
 
 
+def app_reach():
+    """how the `pictures` server reaches the app, to put a picture into it"""
+    return placing.settings(APP, [CLI, *A["args"](PORT)], mcp_env())
+
+
 def tool_label(name):
     t = str(name).split("__")[-1]
+    if t in ("generate_image", "image_generation"): return "Generating a picture"
+    if t == "save_image": return "Saving the picture"
+    if t == "place_image": return "Placing the picture"
     if "list" in t or "describe" in t or "help" in t: return "Finding commands"
     if "inspect" in t or "get" in t or "state" in t or "read" in t: return f"Checking the {A['what']}"
     if "export" in t or "render" in t or "screenshot" in t: return "Looking at the result"
@@ -261,6 +276,9 @@ def claude_access():
 def run_claude(prompt, session, images=(), model="", effort="", job=None):
     job = job or quiet_job("claude", session)
     mcp = {"mcpServers": {A["key"]: {"command": CLI, "args": A["args"](PORT), "env": mcp_env()}}}
+    if not A.get("limited"):                            # pictures the editor asks for, made with their ChatGPT plan
+        py, pargs = imaging.server("claude", DIR, OUT)
+        mcp["mcpServers"]["pictures"] = {"command": py, "args": pargs, "env": app_reach()}
     model = model or os.environ.get("ADZIM_CLAUDE_MODEL", "")   # none: the account's own default (each plan has its own)
     args = [exe("claude"), "-p", prompt, "--output-format", "stream-json", "--verbose",
             *(["--model", model] if model else []), *(["--effort", effort] if effort else []),
@@ -330,16 +348,17 @@ def run_codex(prompt, thread, images=(), model="", effort="", job=None):
            "-c", f'mcp_servers.{k}.args={toml(A["args"](PORT))}',
            "-c", f'mcp_servers.{k}.default_tools_approval_mode="approve"',
            "-c", f'mcp_servers.{k}.tool_timeout_sec={TIMEOUT}',
-           "-c", 'approval_policy="never"']
+           "-c", 'approval_policy="never"', *([] if A.get("limited") else imaging.codex_settings(DIR, OUT, 120, app_reach()))]
     if mcp_env():
         cfg += ["-c", f"mcp_servers.{k}.env={{ {', '.join(f'{n} = {toml(v)}' for n, v in mcp_env().items())} }}"]
     if model or os.environ.get("ADZIM_CODEX_MODEL"): cfg += ["-m", model or os.environ["ADZIM_CODEX_MODEL"]]
     if effort: cfg += ["-c", f'model_reasoning_effort="{effort}"']
-    pics = [a for i in images for a in ("-i", str(i))]
+    # --image=…, one word: after "-i file" Codex takes the message itself for one more picture, and has no message left
+    pics = [f"--image={i}" for i in images]
     # full access, as the editor chose: shell commands and files anywhere, with no sandbox and no approvals
-    base = [exe("codex"), "exec", "--json", "--ignore-user-config", "--skip-git-repo-check", *pics,   # not last: -i takes every word after it
+    base = [exe("codex"), "exec", "--json", "--ignore-user-config", "--skip-git-repo-check",
             *(codex_limits() if A.get("limited") else ["--dangerously-bypass-approvals-and-sandbox"]),
-            "-C", str(WORK), "-o", out, *cfg]
+            "-C", str(WORK), "-o", out, *cfg, *pics]
     args = base + (["resume", thread, prompt] if thread else [prompt])
     p = subprocess.Popen(args, cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          encoding="utf-8", errors="replace", **NO_WINDOW)
@@ -350,6 +369,7 @@ def run_codex(prompt, thread, images=(), model="", effort="", job=None):
         try: m = json.loads(line)
         except ValueError: continue
         job.seen_session(m.get("thread_id"))
+        if m.get("thread_id"): imaging.note_thread(DIR, m["thread_id"])
         item = m.get("item") or {}
         if m.get("type") == "item.started": codex_step(job, item)
         if m.get("type") == "item.completed" and item.get("type") == "agent_message": job.said(item.get("text"))
@@ -457,9 +477,6 @@ def attach(f):
 def drop_attached(): shutil.rmtree(WORK / "attached", ignore_errors=True)
 
 
-IMAGES = {"jpg", "jpeg", "png", "gif", "webp", "tif", "tiff", "bmp"}
-
-
 def prompt_for(msgs, brain, last_brain):
     parts = [] if A.get("limited") else [f"{NAME} (the editor's app). Editor's home: {Path.home()}. Finished files go in {OUT}."]
     if last_brain and last_brain != brain:
@@ -468,10 +485,25 @@ def prompt_for(msgs, brain, last_brain):
             parts.append("(The conversation so far, with the other brain:)\n" +
                          "\n".join(f"{'Editor' if l['who'] == 'me' else 'Agent'}: {l['text']}" for l in earlier))
     files = [f for m in msgs for f in m.get("files") or []]
-    if A.get("limited"): files = [attach(f) for f in files]
-    if files: parts.append("Attached files (on this computer):\n" + "\n".join(f"- {f}" for f in files))
+    images, lines = [], []
+    folder = WORK / "attached" / str(msgs[-1].get("id") or "message")
+    for f in files:
+        ext = Path(f).suffix.lower().lstrip(".")
+        if A.get("limited") and Path(f).is_file() and ext not in pictures.PICTURES: f = attach(f)
+        line = f"- {f}"
+        if not Path(f).is_file(): line += " (the file is gone)"
+        elif ext in pictures.PICTURES:
+            pic = pictures.look_at(f, folder, f"picture-{len(images) + 1}")
+            if pic: images.append(pic); line += f" (a picture; look at it here: {pic})"
+            else: line += " (a picture that could not be opened here; say so to the editor)"
+        elif ext in ("docx", "odt") and not A.get("limited"):
+            words = folder / f"document-{len(lines) + 1}.txt"; folder.mkdir(parents=True, exist_ok=True)
+            if pictures.document_text(f, words): line += f" (its text: {words})"
+        lines.append(line)
+    if folder.exists():   # only the last 20 messages' copies are kept (this program's own; never the editor's files)
+        for old in sorted(folder.parent.iterdir(), key=lambda p: p.stat().st_mtime)[:-20]: shutil.rmtree(old, ignore_errors=True)
+    if lines: parts.append("Attached files (on this computer):\n" + "\n".join(lines))
     parts.append("\n\n".join(m.get("text") or "" for m in msgs))
-    images = [f for f in files if f.rsplit(".", 1)[-1].lower() in IMAGES and Path(f).is_file()]
     return "\n\n".join(parts), images
 
 
@@ -517,116 +549,12 @@ def model_refused(err):
     return not needs_login(e) and any(w in e for w in MODEL_WORDS)
 
 
-# ---- the sign-in, without a terminal: ChatGPT (`codex login`) and Claude (`claude auth login`;
-# Claude Code is installed first, with Anthropic's own installer, if this computer has none). The
-# panel drops a flag file (login, logout: its text names the brain), the login runs here with no window and opens the
-# browser at the sign-in page (its URL is passed on too, for an "Open again" button), and each brain's result goes to
-# ADZIM_DIR/login.json {brain: {"state": "in"|"out"|"waiting"|"error", "detail", "url", "t"}}.
-LOGIN = {"proc": None, "brain": "", "lock": threading.Lock()}
-HELPER = {"claude": "Claude Code", "chatgpt": "Codex (the ChatGPT helper)"}
+# ---- the sign-ins, without a terminal (agent_login.py): the panel's Log in, Cancel and Sign out, and login.json
+def after_sign_in(brain):
+    write_catalog()   # the models this account can use
 
 
-def login_state(brain, state, detail="", url=""):
-    with LOGIN["lock"]:
-        all_ = read_json(DIR / "login.json", {})
-        if not isinstance(all_, dict) or "state" in all_: all_ = {}   # the old one-brain file
-        all_[brain] = {"state": state, "detail": detail, "url": url, "t": time.time()}
-        write_json(DIR / "login.json", all_)
-
-
-def status_cmd(brain):
-    return [exe("claude"), "auth", "status", "--text"] if brain == "claude" else [exe("codex"), "login", "status"]
-
-
-def check_login(brain):
-    """the brain's sign-in on this computer (exit 0 when signed in), written to login.json"""
-    try:
-        r = subprocess.run(status_cmd(brain), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, **NO_WINDOW)
-        out = (r.stdout + r.stderr).strip().splitlines()
-        login_state(brain, "in" if r.returncode == 0 else "out", out[-1] if out else "")
-        return r.returncode == 0
-    except FileNotFoundError:
-        # Claude Code comes with the first sign-in; Codex is in the app's tools
-        if brain == "claude": login_state(brain, "out", "")
-        else: login_state(brain, "error", "Codex (the ChatGPT helper) is missing from this app's tools.")
-    except Exception as e:
-        login_state(brain, "error", str(e)[:200])
-    return False
-
-
-def check_logins():
-    for b in LOGIN_BRAINS: check_login(b)
-
-
-def install_claude():
-    """Claude Code, with Anthropic's own installer (into ~/.local/bin), when this computer has none: True when it is there"""
-    if exe("claude") != "claude" or shutil.which("claude"): return True
-    login_state("claude", "waiting", "Installing Claude Code (the first time only, about a minute)…")
-    cmd = (["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm https://claude.ai/install.ps1 | iex"] if WIN
-           else ["bash", "-c", "curl -fsSL https://claude.ai/install.sh | bash"])
-    try:
-        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=600, **NO_WINDOW)
-        log(f"install Claude Code: exit {r.returncode}: {(r.stdout + r.stderr).strip()[-300:]}")
-    except Exception as e:
-        log(f"install Claude Code: {e}")
-    if exe("claude") != "claude": return True
-    login_state("claude", "error", "Claude Code could not be installed. Check the internet connection, then try again.")
-    return False
-
-
-def run_login(brain):
-    """the login in the background: it opens the browser; this waits until the editor finishes there (10 min)"""
-    if brain == "claude" and not install_claude(): return
-    cmd = [exe("claude"), "auth", "login", "--claudeai"] if brain == "claude" else [exe("codex"), "login"]
-    try:
-        # stdin stays open (and empty): Claude Code's login waits there for a pasted code if the browser's return fails
-        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True, encoding="utf-8", errors="replace", **NO_WINDOW)
-    except FileNotFoundError:
-        login_state(brain, "error", f"{HELPER[brain]} is missing on this computer."); return
-    LOGIN["proc"], LOGIN["brain"] = p, brain
-    login_state(brain, "waiting", "Finish signing in in your browser.")
-    timer = threading.Timer(600, p.kill); timer.start()
-    url = ""
-    for line in p.stdout:
-        log(f"login ({brain}): {line.rstrip()[:200]}")
-        m = re.search(r"https://\S+", line)
-        if m and not url:
-            url = m.group(0); login_state(brain, "waiting", "Finish signing in in your browser.", url)
-        if brain == "claude" and re.search(r"(?i)login successful|logged in", line): break   # done: don't wait on stdin
-    timer.cancel()
-    if p.poll() is None:
-        try: p.wait(timeout=5)
-        except subprocess.TimeoutExpired: p.kill()
-    LOGIN["proc"], LOGIN["brain"] = None, ""
-    if check_login(brain):
-        log(f"{LABEL[brain]}: logged in"); write_catalog()   # the models this account can use
-    else:
-        login_state(brain, "out", "The sign-in was not finished. Try again.")
-
-
-def flag_brain(name):
-    """a flag file's brain (its text), or the first the panel signs in to"""
-    t = (DIR / name).read_text(encoding="utf-8", errors="replace").strip() if (DIR / name).exists() else ""
-    (DIR / name).unlink(missing_ok=True)
-    return t if t in LOGIN_BRAINS else LOGIN_BRAINS[0]
-
-
-def login_flags():
-    """the panel's login screen and menu: login, login_cancel, logout (flag files, present once)"""
-    if (DIR / "login").exists():
-        b = flag_brain("login")
-        if not LOGIN["proc"]: threading.Thread(target=run_login, args=(b,), daemon=True).start()
-    if (DIR / "login_cancel").exists():
-        (DIR / "login_cancel").unlink(missing_ok=True)
-        if LOGIN["proc"]: LOGIN["proc"].kill()
-    if (DIR / "logout").exists():
-        b = flag_brain("logout")
-        cmd = [exe("claude"), "auth", "logout"] if b == "claude" else [exe("codex"), "logout"]
-        try: subprocess.run(cmd, capture_output=True, timeout=30, **NO_WINDOW)
-        except Exception as e: log(f"logout: {e}")
-        check_login(b)
+LOGINS = Logins(DIR, log, after_sign_in, lambda text: CHAT.add("note", text))
 
 
 def take_inbox():
@@ -671,7 +599,10 @@ def main():
     for d in (DIR / "inbox", WORK, OUT): d.mkdir(parents=True, exist_ok=True)
     guide = HERE / f"{APP.upper()}.md"
     text = (guide.read_text(encoding="utf-8") if guide.is_file() else "") + files_note()
-    for name in ("CLAUDE.md", "AGENTS.md"): (WORK / name).write_text(text, encoding="utf-8")
+    # an app older than this brain: its guide still says the Agent has no pictures of its own
+    text = re.sub(r"No AI image(?: or video)? generation and no paid (?:image )?services\.", "No AI video generation and no paid services.", text)
+    for name, brain in (("CLAUDE.md", "claude"), ("AGENTS.md", "chatgpt")):
+        (WORK / name).write_text(text + ("" if A.get("limited") else imaging.guide(brain, OUT, APP)), encoding="utf-8")
     CHAT = Chat()
     if A.get("limited"): drop_attached()
     threading.Thread(target=PAPAN.tick, daemon=True).start()
@@ -680,13 +611,13 @@ def main():
         job = CURRENT.get("job")
         if job and not job.done:
             job.cut = "closed"; UNFINISHED.keep(job)
+        OUTCOMES.forget(); LOGINS.close(); imaging.collect(DIR, OUT)
         write_json(DIR / "sessions.json", {}); CHAT.lines = []; CHAT.set(busy=False, status="")
         log("the app quit: the chat is cleared"); os._exit(0)
     signal.signal(signal.SIGTERM, quit_now)
     threading.Thread(target=write_catalog, daemon=True).start()
-    for f in ("login_cancel", "logout"): (DIR / f).unlink(missing_ok=True)   # "login" may be the panel's, just pressed
-    threading.Thread(target=check_logins, daemon=True).start()
-    CHAT.set(busy=False, status="")
+    LOGINS.start()
+    CHAT.set(busy=False, status="", outcome=OUTCOMES.crashed())
     left = UNFINISHED.get()
     if left and left.get("reason") == "closed":   # the app closed during a job: say so, and how to go on
         CHAT.add("note", jobs.resume_note(left, NAME))
@@ -702,7 +633,6 @@ def main():
             CHAT.lines = []; CHAT.set(busy=False, status="")
             if A.get("limited"): drop_attached()
         (DIR / "stop").unlink(missing_ok=True)       # a Stop pressed while idle means nothing
-        login_flags()
         usage_flag(sessions)
         msgs = take_inbox()
         if not msgs:
@@ -714,6 +644,8 @@ def main():
         if brain not in BRAINS: brain = DEFAULT_BRAIN
         pick = lambda key: (settings.get(key) or {}).get(brain, "") if isinstance(settings.get(key), dict) else ""
         model, effort = pick("model"), pick("effort")
+        t0, kind = time.time(), "failed"
+        OUTCOMES.begin()
         CHAT.set(busy=True, status=f"Thinking ({LABEL[brain]}{' · ' + model if model else ''})")
         prompt, images = prompt_for(msgs, brain, last_brain)
         asked = "\n\n".join((m.get("text") or "").strip() for m in msgs).strip()
@@ -722,11 +654,13 @@ def main():
         if left and wants_go_on(msgs):
             # "continue": the cut-off job's own session, told what was done; the counts go on from there
             if left.get("brain") == brain and left.get("session"): session = left["session"]
-            prompt = jobs.resume_prompt(left, NAME, A["what"], extra=prompt if last_brain and last_brain != brain else "")
+            prompt = jobs.resume_prompt(left, NAME, A["what"], extra="\n\n".join(
+                filter(None, (imaging.already(DIR), prompt if last_brain and last_brain != brain else ""))))
             job = Job(brain, LABEL[brain], left["request"], session, status, None, before=left)
             log(f"going on with the cut-off job ({left.get('reason')}, {left.get('steps')} steps)")
         else:
             if left: UNFINISHED.drop()        # a new request: the cut-off job is left as it is
+            imaging.begin(DIR)
             job = Job(brain, LABEL[brain], asked or "(the attached files)", session, status, None)
         def keep_session(sid, brain=brain):
             sessions[brain] = sid; write_json(DIR / "sessions.json", sessions)
@@ -747,30 +681,32 @@ def main():
             sessions[brain] = sid; sessions["last"] = brain; last_brain = brain
             write_json(DIR / "sessions.json", sessions)
             UNFINISHED.drop()
-            CHAT.add("adzim", text.strip() or "(no answer)")
+            CHAT.add("adzim", (text.strip() or "(no answer)") + imaging.saved_line(imaging.collect(DIR, OUT)))
+            kind = "question" if jobs.asks(text) else "done"
         except Cut as cut:
+            kind = jobs.outcome_of(cut.job.cut)
             rec = UNFINISHED.keep(cut.job)
             sessions["last"] = brain; last_brain = brain; write_json(DIR / "sessions.json", sessions)
             if cut.job.partial(): CHAT.add("adzim", cut.job.partial())
-            CHAT.add("note", jobs.cut_note(rec, NAME))
+            CHAT.add("note", jobs.cut_note(rec, NAME) + imaging.saved_line(imaging.collect(DIR, OUT)))
         except FileNotFoundError:
-            if brain in LOGIN_BRAINS: check_login(brain)   # the panel offers the sign-in (which installs Claude Code)
+            LOGINS.check(brain)   # the panel offers the sign-in (which installs Claude Code)
             CHAT.add("note", f"{LABEL[brain]} is not installed on this computer ({'claude' if brain == 'claude' else 'codex'} command).")
         except Exception as e:
             log(f"error: {e}")
             if needs_login(e):
-                if brain in LOGIN_BRAINS: check_login(brain)   # the panel shows its login screen
+                LOGINS.refuse(brain) if sign_in_ended(e) else LOGINS.check(brain)   # the panel shows its login screen
                 CHAT.add("note", f"{LABEL[brain]} needs you to sign in. Press \"Log in with {LABEL[brain]}\", finish signing in "
                                  "in your browser, then send your message again.")
             elif job.steps:
                 # it failed part way (a lost connection): what it did is kept, and "continue" goes on with it
                 job.cut = "error"; rec = UNFINISHED.keep(job)
-                CHAT.add("note", f"{LABEL[brain]} stopped: {plain_error(e)}\n\n" + jobs.cut_note(rec, NAME))
+                CHAT.add("note", f"{LABEL[brain]} stopped: {plain_error(e)}\n\n" + jobs.cut_note(rec, NAME) + imaging.saved_line(imaging.collect(DIR, OUT)))
             else:
                 CHAT.add("note", f"{LABEL[brain]} stopped: {plain_error(e)}")
         finally:
             job.finish(); CURRENT["job"] = None
-        CHAT.set(busy=False, status="")
+        CHAT.set(busy=False, status="", outcome=OUTCOMES.end(kind, time.time() - t0))
     # the app quit: its chat goes with it (the launcher clears it again on the next start, after a crash)
     write_json(DIR / "sessions.json", {}); CHAT.lines = []; CHAT.set(busy=False, status="")
     log("the app closed; the chat is cleared and the brain ends")

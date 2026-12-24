@@ -1,0 +1,6 @@
+asset:        done.wav
+title:        The Agent's "done" sound: two bell notes going up: the work is finished
+author:       Adzim (AI Suite), made with Claude Code
+source:       Original work: computed by tools/make_sounds.py in this repository; no recording or sample was used
+license:      MIT OR Apache-2.0
+added:        2026-12-23

@@ -86,5 +86,29 @@ class CutOff(unittest.TestCase):
             self.assertIn(jobs.REASONS[reason][0], note)
 
 
+class Outcomes(unittest.TestCase):
+    def test_an_answer_that_ends_by_asking_is_a_question(self):
+        for t in ("Which one?", "Done.\n\nNak saya teruskan?", "**Which one?**", 'He said "which one?"', "(Shall I go on?)", "Which one? 🙂👍🏽", "Which one?!",
+                  "`Which one?`\n\n", "どちらにしますか？", "أيهما تريد؟", "Ποιο θέλεις;", "¿Cuál?»", "Which one?\n\n---\n", "- Which one? ❤️", "Which one ❓"):
+            self.assertTrue(jobs.asks(t), t)
+
+    def test_any_other_answer_is_not(self):
+        for t in ("Done.", "", None, "Which one? I took the first.", "Why? Because.\n\nDone!", "Is it blue?\n\nIt is. 🙂", "x = 1;", "Which:\n\n1. A\n2. B", "🙂", "---"):
+            self.assertFalse(jobs.asks(t), t)
+
+    def test_the_id_grows_across_restarts_even_when_the_file_is_lost(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = jobs.Outcomes(d, 1).end("done", 1)["id"]; b = jobs.Outcomes(d, 1).end("failed", 1)["id"]
+            (Path(d) / "outcome.json").write_text("rubbish")
+            self.assertLess(a, b); self.assertGreaterEqual(jobs.Outcomes(d, 1).end("done", 1)["id"], a)
+
+    def test_a_crash_is_told_to_the_same_app_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            for app, kind in ((1, "failed"), (2, None)):
+                jobs.Outcomes(d, 1).begin()
+                got = jobs.Outcomes(d, app).crashed()
+                self.assertEqual(got and got["kind"], kind); self.assertIsNone(jobs.Outcomes(d, app).crashed())
+
+
 if __name__ == "__main__":
     unittest.main()

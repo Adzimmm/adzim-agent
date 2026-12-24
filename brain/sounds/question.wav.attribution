@@ -1,0 +1,6 @@
+asset:        question.wav
+title:        The Agent's "question" sound: three light notes, the last one left hanging: the Agent asks something
+author:       Adzim (AI Suite), made with Claude Code
+source:       Original work: computed by tools/make_sounds.py in this repository; no recording or sample was used
+license:      MIT OR Apache-2.0
+added:        2026-12-23

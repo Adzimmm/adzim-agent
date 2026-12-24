@@ -14,24 +14,39 @@
 //! - `settings.json`    {"brain": "claude"|"chatgpt", "model": {brain: id}, "effort": {brain: level}}, by the panel
 //! - `models.json`      the brain's catalog {brain: [{"id", "label", "efforts": [..]}]}, for the pickers
 //! - `stop`, `clear`    present once: stop the answer being made / start a new conversation
+//! - `alerts.json`      {"sound": bool}, by the panel: whether the Agent's end is heard ([`alert`])
 //!
-//! The robot button at the bottom right, or ⌘⇧A, opens and closes it.
+//! The robot button at the bottom right, or ⌘⇧A, opens and closes it. The small loudspeaker at its edge switches the
+//! Agent's sound, whether the panel is open or not.
+
+pub mod alert;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Key, KeyboardShortcut, Layout, Margin, Modifiers,
-    Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2,
+    Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2,
 };
 use serde_json::{Value, json};
 
 const BRAINS: [(&str, &str); 2] = [("claude", "Claude"), ("chatgpt", "ChatGPT")];
 const POLL_SECS: f32 = 0.4;
+/// The panel not drawn for this long: the app's window is hidden, and [`watch`] follows the Agent.
+const HIDDEN: Duration = Duration::from_secs(3);
 const INPUT_MAX_LINES: usize = 6;
 const MAX_FILES: usize = 10;
+/// The robot button: its size, and its middle from the window's bottom right corner.
+const ROBOT: f32 = 34.0;
+const ROBOT_AT: Vec2 = vec2(-31.0, -51.0);
+/// The sound switch on the robot's edge: its middle from the robot's, and the square that takes its clicks.
+const SOUND_AT: Vec2 = vec2(-15.0, -15.0);
+const SOUND_HIT: f32 = 22.0;
+/// The robot and its sound switch, up from the window's bottom: the panel stays above them.
+const ROBOT_H: f32 = 78.0;
 
 /// Claude Code's model aliases and effort levels (Codex's come from the brain's `models.json`).
 const CLAUDE_MODELS: [(&str, &str); 4] = [
@@ -52,6 +67,7 @@ struct Tokens {
     text_faint: Color32,
     well: Color32,
     field_bg: Color32,
+    panel: Color32,
     border: Color32,
     hover: Color32,
     separator: Color32,
@@ -68,6 +84,7 @@ impl Tokens {
             text_faint: v.weak_text_color().gamma_multiply(0.7),
             well: v.widgets.inactive.weak_bg_fill,
             field_bg: v.extreme_bg_color,
+            panel: v.panel_fill,
             border: v.widgets.noninteractive.bg_stroke.color,
             hover: v.widgets.hovered.weak_bg_fill,
             separator: v.widgets.noninteractive.bg_stroke.color,
@@ -116,16 +133,25 @@ struct Panel {
     menu_open: bool,
     composer_h: f32,
     input_focused: bool,
-    /// Put the keyboard in the chat box when it is next drawn (`compose`).
-    to_input: bool,
-    /// Each brain's login on this computer, from the brain's `login.json` {brain: {"state", "detail", "url"}}: "in",
-    /// "out", "waiting", "error" ("" = not known yet), what it says, and the sign-in page while waiting.
-    logins: BTreeMap<String, (String, String, String)>,
+    /// The chat box takes the keys when it is next drawn: the panel opened, or a click in it left them with nothing,
+    /// and what is typed next would run the app's shortcuts.
+    want_input: bool,
+    /// Esc was pressed in the chat box: it lets go of the keys when it is next drawn ([`take_escape`]).
+    leave_input: bool,
+    /// The chat box had the keys when the pointer was last pressed: the sound switch gives them back.
+    keys_at_press: bool,
+    /// The panel was open in the last frame.
+    was_open: bool,
+    /// Each brain's login on this computer, from the brain's `login.json` {brain: {"state", "detail"}}: "in", "out",
+    /// "waiting", "error" ("" = not known yet), and what it says. (Its "url" is not for the panel: opened from here,
+    /// Claude's page gives a code to copy instead of signing in.)
+    logins: BTreeMap<String, (String, String)>,
+    /// ... and the cursor goes after what is in it ([`compose`]).
+    to_end: bool,
     /// The brain the login screen is for now (one not signed in, the one signing in first), and its state.
     login_for: String,
     login_state: String,
     login_detail: String,
-    login_url: String,
     login_mtime: Option<SystemTime>,
     /// Each brain's plan usage (the header's ring), from the brain's `usage.json`; the details card is open; Refresh
     /// was pressed (until the brain writes the usage again).
@@ -133,6 +159,15 @@ struct Panel {
     usage_mtime: Option<SystemTime>,
     usage_open: bool,
     usage_refreshing: bool,
+    /// The timer of the Agent's work, how it ended, and the sound and notification that say so.
+    alerts: alert::Alerts,
+    /// The last run's end as the brain wrote it ({"id", "kind", "secs"}; Null from an older brain).
+    outcome: Value,
+    /// The brain died at work, or cannot start: the run under way has failed.
+    broken: bool,
+    /// When the panel (or its button) was last drawn, and whether [`watch`] runs.
+    drawn: Instant,
+    watched: bool,
 }
 
 /// This build's `adzim/build.json` (make_app.sh, or adzim/build-windows.ps1 in filmcraft-adzim on Windows).
@@ -204,20 +239,6 @@ fn no_window(c: &mut std::process::Command) -> &mut std::process::Command {
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     c
-}
-
-/// Opens a web page in the default browser.
-fn open_url(url: &str) {
-    #[cfg(windows)]
-    let mut c = std::process::Command::new("explorer.exe");
-    #[cfg(not(windows))]
-    let mut c = std::process::Command::new("/usr/bin/open");
-    let _ = c
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
 }
 
 /// The app's name as the editor sees it: the build's own, or the display name.
@@ -406,8 +427,9 @@ fn effort_label(e: &str) -> &str {
     }
 }
 
-/// `Contents/Resources/adzim/kraf_otak.py` beside the running app (Windows: `<app>\adzim\kraf_otak.py`), or
-/// `ADZIM_OTAK` (a build run from the repo).
+/// What starts the brain, in `Contents/Resources/adzim` beside the running app (Windows: `<app>\adzim`):
+/// `agent_boot.py`, which picks the newest brain on this computer, else `kraf_otak.py` itself; or `ADZIM_OTAK` (a build
+/// run from the repo).
 fn brain_script() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("ADZIM_OTAK")
         .map(PathBuf::from)
@@ -415,17 +437,54 @@ fn brain_script() -> Option<PathBuf> {
     {
         return Some(p);
     }
-    resource("kraf_otak.py")
+    resource(BOOT).or_else(|| resource("kraf_otak.py"))
 }
 
-/// The brain's command: python3 from the PATH the launcher set (Homebrew's first) on the Mac; on Windows the app's
-/// own `tools\uv.exe` (Python 3.12, downloaded by uv the first time), or python from the PATH in a dev build.
+const BOOT: &str = "agent_boot.py";
+
+/// What the script of [`brain_script`] is told: `agent_boot.py` starts the brain it is given.
+fn brain_args(script: &std::path::Path) -> &'static [&'static str] {
+    if script.file_name().is_some_and(|n| n == BOOT) {
+        &["kraf_otak"]
+    } else {
+        &[]
+    }
+}
+
+/// `agent_alert.py`, beside the brain's script: the sound and the notification.
+fn alert_script() -> Option<PathBuf> {
+    Some(brain_script()?.with_file_name("agent_alert.py")).filter(|p| p.is_file())
+}
+
+/// The folder with uv.exe, codex.exe and the other tools (Windows), for the app in `app`: its own `tools\` when it
+/// has one (its folder copied alone), else the one the suite's apps share, beside their folders. The launchers in each
+/// app's repo look in the same order.
+fn tools_dir(app: &std::path::Path) -> PathBuf {
+    let own = app.join("tools");
+    match app.parent() {
+        Some(suite) if !own.join("uv.exe").is_file() => suite.join("tools"),
+        _ => own,
+    }
+}
+
+/// The Python that comes with the tools, in `tools`: nothing to download on a new computer.
+fn own_python(tools: &std::path::Path) -> Option<PathBuf> {
+    Some(tools.join("python").join("python.exe")).filter(|p| p.is_file())
+}
+
+/// The brain's command: python3 from the PATH the launcher set (Homebrew's first) on the Mac; on Windows
+/// the Python in [`tools_dir`], else its `uv.exe` (Python 3.12, downloaded by uv the first time), or python from the PATH in a dev build.
 fn brain_command(script: &std::path::Path) -> std::process::Command {
     if cfg!(windows) {
-        let uv = std::env::current_exe()
+        let tools = std::env::current_exe()
             .ok()
-            .and_then(|e| Some(e.parent()?.join("tools").join("uv.exe")))
-            .filter(|u| u.is_file());
+            .and_then(|e| Some(tools_dir(e.parent()?)));
+        if let Some(python) = tools.as_deref().and_then(own_python) {
+            let mut c = std::process::Command::new(python);
+            c.args(["-I", "-B"]).arg(script);
+            return c;
+        }
+        let uv = tools.map(|t| t.join("uv.exe")).filter(|u| u.is_file());
         if let Some(uv) = uv {
             let mut c = std::process::Command::new(uv);
             c.args([
@@ -507,17 +566,25 @@ impl Panel {
             menu_open: false,
             composer_h: 0.0,
             input_focused: false,
-            to_input: false,
+            want_input: false,
+            leave_input: false,
+            keys_at_press: false,
+            was_open: false,
+            to_end: false,
             logins: BTreeMap::new(),
             login_for: String::new(),
             login_state: String::new(),
             login_detail: String::new(),
-            login_url: String::new(),
             login_mtime: None,
             usage: BTreeMap::new(),
             usage_mtime: None,
             usage_open: false,
             usage_refreshing: false,
+            alerts: alert::Alerts::load(&dir),
+            outcome: Value::Null,
+            broken: false,
+            drawn: Instant::now(),
+            watched: false,
             dir,
         };
         p.poll(true);
@@ -533,6 +600,55 @@ impl Panel {
 
     fn brain_running(&mut self) -> bool {
         matches!(self.child.as_mut().map(|c| c.try_wait()), Some(Ok(None)))
+    }
+
+    /// The Agent works, or a message waits for it.
+    fn working(&self) -> bool {
+        self.busy || !self.pending.is_empty()
+    }
+
+    /// The timer's line above the chat box: the time so far, or how the last run ended and its total. The flag: running.
+    fn run_line(&self) -> Option<(String, bool)> {
+        if let Some(d) = self.alerts.running() {
+            return Some((format!("Working for {}", alert::clock(d)), true));
+        }
+        let (end, d) = self.alerts.last()?;
+        Some((end.words(d), false))
+    }
+
+    /// The brain's progress line without the time in it, while the timer shows a better one.
+    fn status_shown(&self) -> String {
+        if self.alerts.running().is_some() {
+            without_time(&self.status)
+        } else {
+            self.status.clone()
+        }
+    }
+
+    /// Follows the timer and tells how a run ended; after each poll. `focused` = the app's window is in front.
+    fn alert(&mut self, focused: bool) {
+        let title = app_title(self.app);
+        let now = alert::Now {
+            app: &title,
+            focused,
+            recording: RECORDING.load(Ordering::Relaxed),
+            python: &brain_command,
+            script: alert_script(),
+        };
+        if std::mem::take(&mut self.broken) {
+            self.alerts.fail(&now);
+        }
+        let busy = self.working();
+        let outcome = Some(&self.outcome).filter(|o| o.is_object());
+        self.alerts.update(busy, outcome, &now);
+    }
+
+    /// While a run goes on, [`watch`] is there for the time the window is hidden.
+    fn follow(&mut self) {
+        if self.alerts.running().is_some() && !self.watched {
+            self.watched = true;
+            std::thread::spawn(watch);
+        }
     }
 
     fn models(&self) -> Vec<ModelOpt> {
@@ -569,7 +685,21 @@ impl Panel {
         if self.brain_running() {
             return;
         }
-        self.child = None;
+        if self.child.take().is_some() {
+            // it ended by itself: the end of its log says why (it is started again below)
+            let log = std::fs::read(self.dir.join("otak.log")).unwrap_or_default();
+            let log = String::from_utf8_lossy(&log);
+            let why = log
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("no reason given")
+                .trim();
+            self.note = format!("The Agent stopped and is started again: {why}");
+            // what it worked on is lost; a message it had not taken yet is still there for the next one
+            self.broken = self.pending.is_empty();
+            self.busy = false;
+        }
         if self.started.is_some_and(|t| t.elapsed().as_secs() < 10) {
             return;
         }
@@ -579,10 +709,16 @@ impl Panel {
                 "{}'s Agent brain is missing (kraf_otak.py)",
                 display(self.app)
             );
+            self.broken = true;
             return;
         };
+        // the sign-ins are not known until this brain has looked at them
+        let _ = std::fs::remove_file(self.dir.join("login.json"));
+        self.logins.clear();
+        self.pick_login();
         let log = std::fs::File::create(self.dir.join("otak.log")).ok();
         let mut cmd = brain_command(&script);
+        cmd.args(brain_args(&script));
         cmd.env("PYTHONDONTWRITEBYTECODE", "1")
             .env("ADZIM_DIR", &self.dir)
             .env("ADZIM_APP", self.app)
@@ -605,9 +741,11 @@ impl Panel {
                 // its pid, so the launcher ends only this app's brain (one left from a crash, or at quit)
                 let _ = std::fs::write(self.dir.join("brain.pid"), c.id().to_string());
                 self.child = Some(c);
-                self.note.clear();
             }
-            Err(e) => self.note = format!("Could not start the Agent's brain: {e}"),
+            Err(e) => {
+                self.note = format!("Could not start the Agent's brain: {e}");
+                self.broken = true;
+            }
         }
     }
 
@@ -668,13 +806,16 @@ impl Panel {
         let lm = std::fs::metadata(&lf).and_then(|m| m.modified()).ok();
         if lm != self.login_mtime {
             self.login_mtime = lm;
+            if lm.is_some() {
+                self.note.clear(); // the brain runs
+            }
             let v = read_json(&lf).unwrap_or(Value::Null);
             for b in login_brains() {
                 let e = &v[*b];
                 if e.is_object() {
                     let s = |k: &str| e[k].as_str().unwrap_or_default().to_string();
                     self.logins
-                        .insert((*b).to_string(), (s("state"), s("detail"), s("url")));
+                        .insert((*b).to_string(), (s("state"), s("detail")));
                 }
             }
             self.pick_login();
@@ -729,6 +870,7 @@ impl Panel {
             .retain(|(id, _, _)| !ids.contains(&id.as_str()));
         self.busy = v["busy"].as_bool().unwrap_or(false);
         self.status = v["status"].as_str().unwrap_or("").into();
+        self.outcome = v["outcome"].clone();
     }
 
     fn attach(&mut self, paths: Vec<String>) {
@@ -756,6 +898,7 @@ impl Panel {
                 self.pending
                     .push((id, text, std::mem::take(&mut self.files)));
                 self.input.clear();
+                self.alerts.sent();
             }
             Err(e) => self.note = format!("Could not send: {e}"),
         }
@@ -783,16 +926,33 @@ impl Panel {
             .find(|b| **b == self.brain && matches!(st(b).as_str(), "waiting" | "out" | "error"));
         let first = picked.or(waiting).or(out);
         self.login_for = first.map_or(String::new(), |b| (*b).to_string());
-        let (state, detail, url) = self
+        (self.login_state, self.login_detail) = self
             .logins
             .get(&self.login_for)
             .cloned()
             .unwrap_or_default();
-        (self.login_state, self.login_detail, self.login_url) = (state, detail, url);
     }
 
     /// A brain the panel signs in to is not signed in on this computer: the panel shows its login screen (the owner's
     /// app: only for the brain picked).
+    fn keep_escape(&mut self, raw: &mut egui::RawInput) {
+        if !(self.open && self.input_focused) {
+            return;
+        }
+        raw.events.retain(|e| {
+            let escape = matches!(
+                e,
+                egui::Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                }
+            );
+            self.leave_input |= escape;
+            !escape
+        });
+    }
+
     fn needs_login(&self) -> bool {
         !self.login_for.is_empty() && self.brain == self.login_for
     }
@@ -802,8 +962,8 @@ impl Panel {
         self.logins.get(brain).map_or("", |l| l.0.as_str())
     }
 
-    /// Starts a brain's sign-in: the brain runs `claude auth login` (installing Claude Code first if this computer has
-    /// none) or `codex login` with no window, which opens the sign-in page in the browser.
+    /// Starts a brain's sign-in, afresh when one already waits: the brain runs `claude auth login` (installing Claude Code
+    /// first if this computer has none) or `codex login` with no window, which opens the sign-in page in the browser.
     fn start_login(&mut self, brain: &str) {
         self.ensure_brain();
         self.flag_for("login", brain);
@@ -812,15 +972,14 @@ impl Panel {
             (
                 "waiting".into(),
                 "Opening the sign-in page in your browser…".into(),
-                String::new(),
             ),
         );
         self.pick_login();
     }
 
     fn pick_files(&mut self) {
-        if self.picked.is_some() {
-            return;
+        if self.picked.is_some() || cfg!(test) {
+            return; // a test opens no window on the screen of who runs it
         }
         let (tx, rx) = std::sync::mpsc::channel();
         self.picked = Some(rx);
@@ -830,7 +989,7 @@ impl Panel {
             let out = {
                 // Windows' own Open dialog, through PowerShell (no extra crate)
                 let ps = format!(
-                    "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; $d.Title = 'References for Agent ({})'; if ($d.ShowDialog() -eq 'OK') {{ [Console]::OutputEncoding = [Text.Encoding]::UTF8; $d.FileNames }}",
+                    "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; if (-not [Environment]::GetFolderPath('Desktop')) {{ $d.InitialDirectory = $env:SystemDrive + '\\' }}; $d.Title = 'References for Agent ({})'; if ($d.ShowDialog() -eq 'OK') {{ [Console]::OutputEncoding = [Text.Encoding]::UTF8; $d.FileNames }}",
                     app.replace('\'', "''")
                 );
                 no_window(std::process::Command::new("powershell.exe").args([
@@ -1122,10 +1281,80 @@ fn round_button(
             p.rect_filled(Rect::from_center_size(c, vec2(k * 1.4, k * 1.4)), 2.0, fg);
         }
     }
+    if resp.has_focus() {
+        p.circle_stroke(c, size / 2.0 - 0.5, Stroke::new(2.0, t.accent_hover));
+    }
     if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+/// The Agent's sound on or off: a small loudspeaker disc on the robot's edge, filled with its waves (on) or hollow and
+/// struck through (off). The text's colour on the panel's, so it stands out on any theme and on the robot.
+fn sound_switch(ui: &mut egui::Ui, on: bool, t: &Tokens) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(SOUND_HIT, SOUND_HIT), Sense::click());
+    let name = if on {
+        "Agent sound: on"
+    } else {
+        "Agent sound: off"
+    };
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
+    let (p, c) = (ui.painter(), rect.center());
+    let (disc, ink) = if on {
+        (t.text, t.panel)
+    } else {
+        (t.panel, t.text)
+    };
+    let r = if resp.hovered() { 9.5 } else { 8.5 };
+    if resp.has_focus() {
+        p.circle_filled(c, r + 4.0, t.text);
+    }
+    p.circle_filled(c, r + 1.5, t.panel); // apart from the robot
+    p.circle(c, r - 0.5, disc, Stroke::new(1.0, t.text));
+    let at = |x: f32, y: f32| c + vec2(x, y);
+    let horn = [(-5.0, -1.5), (-3.0, -1.5), (0.0, -4.0), (0.0, 4.0)];
+    p.add(egui::Shape::convex_polygon(
+        horn.iter()
+            .chain(&[(-3.0, 1.5), (-5.0, 1.5)])
+            .map(|(x, y)| at(*x, *y))
+            .collect(),
+        ink,
+        Stroke::NONE,
+    ));
+    if on {
+        for wave in [2.4, 4.8] {
+            let arc = (-4..=4).map(|i| {
+                let a = i as f32 * 0.21;
+                at(wave * a.cos(), wave * a.sin())
+            });
+            p.add(egui::Shape::line(arc.collect(), Stroke::new(1.2, ink)));
+        }
+    } else {
+        p.line_segment([at(-4.0, -5.5), at(5.5, 4.0)], Stroke::new(2.4, disc));
+        p.line_segment([at(-4.8, -4.8), at(4.8, 4.8)], Stroke::new(1.4, ink));
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(if on {
+        "Agent sound: on. A short sound when the Agent is done, fails or asks you something. Click to turn it off"
+    } else {
+        "Agent sound: off. Click to turn it on"
+    })
+}
+
+/// "Moving a layer (Claude) · 2 min · 5 steps done" without "2 min" (the brain writes "40 s", "2 min" or "1 h 05 min").
+fn without_time(status: &str) -> String {
+    let is_time = |part: &str| {
+        let words: Vec<&str> = part.split(' ').collect();
+        words.len().is_multiple_of(2)
+            && words
+                .chunks(2)
+                .all(|w| w[0].parse::<u32>().is_ok() && matches!(w[1], "s" | "min" | "h"))
+    };
+    let parts = status.split(" · ").filter(|part| !is_time(part));
+    parts.collect::<Vec<_>>().join(" · ")
 }
 
 /// One message: Adzim's at the left after the mark, the editor's at the right in the accent.
@@ -1257,6 +1486,21 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
     if mark_resp.clicked() {
         p.menu_open = !p.menu_open;
     }
+    // docked, there is no robot button: the sound switch is on the edge of this one
+    if HOST.get().is_some() {
+        let at = Rect::from_center_size(mark_c + vec2(12.0, 12.0), Vec2::splat(SOUND_HIT));
+        let on = p.alerts.sound_on;
+        let mut edge = ui.new_child(egui::UiBuilder::new().max_rect(at).id_salt("adzim-sound"));
+        let sound = sound_switch(&mut edge, on, t);
+        if sound.clicked() {
+            p.alerts.set_sound(!on);
+            ui.ctx().request_repaint();
+        }
+        if sound.clicked_by(egui::PointerButton::Primary) {
+            sound.surrender_focus();
+            p.want_input = p.keys_at_press;
+        }
+    }
     // close, at the far right
     let close_r = Rect::from_center_size(
         pos2(head.max.x - close_w / 2.0, head.center().y),
@@ -1297,7 +1541,7 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
     if close_resp.clicked() {
         close = true;
     }
-    let working = p.busy || !p.pending.is_empty();
+    let working = p.working();
     let running = p.brain_running();
     let (dot, words) = if p.needs_login() {
         let n = login_names(&p.login_for).0;
@@ -1317,9 +1561,11 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
             if p.status.is_empty() {
                 "Working…".to_string()
             } else {
-                p.status.clone()
+                p.status_shown()
             },
         )
+    } else if running && p.login_of(&p.brain).is_empty() {
+        (t.text_faint, "Getting the Agent ready…".to_string())
     } else if running {
         (
             Color32::from_rgb(0x3f, 0xd0, 0x8a),
@@ -1715,6 +1961,7 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
 
     // ---- not signed in: the login screen takes the place of the chat
     if p.needs_login() {
+        p.input_focused = false; // no chat box: the keys are the app's
         login_screen(ui, p, t);
         return close;
     }
@@ -1729,11 +1976,15 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
     } else {
         input_h.max(32.0) + chips_h + 18.0
     };
-    let list_h = (ui.available_height() - composer_h - 10.0).max(48.0);
+    // the timer: its line sits between the conversation and the composer, once there was a message
+    let run = p.run_line();
+    let run_h = if run.is_some() { 22.0 } else { 0.0 };
+    let list_h = (ui.available_height() - composer_h - run_h - 10.0).max(48.0);
     let roomy = list_h > 230.0;
 
     // ---- the conversation
     let mut suggestion = None;
+    let status = p.status_shown();
     egui::ScrollArea::vertical()
         .id_salt("adzim-chat-scroll")
         .max_height(list_h)
@@ -1816,10 +2067,10 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
                                         t.accent_hover.gamma_multiply(a),
                                     );
                                 }
-                                let s = if p.status.is_empty() {
+                                let s = if status.is_empty() {
                                     "Thinking…"
                                 } else {
-                                    p.status.as_str()
+                                    status.as_str()
                                 };
                                 ui.label(RichText::new(s).font(font(12.0)).color(t.text_dim));
                             });
@@ -1831,6 +2082,23 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
         });
     if let Some(s) = suggestion {
         p.input = s;
+    }
+
+    // ---- the timer: the time so far, then the total and how it ended
+    if let Some((line, running)) = run {
+        let size = vec2(ui.available_width(), run_h - ui.spacing().item_spacing.y);
+        let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+        let colour = if running { t.accent_hover } else { t.text_dim };
+        let line = RichText::new(line).font(font(11.5)).color(colour);
+        let label = ui.put(r, egui::Label::new(line));
+        if running {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        } else {
+            // a screen reader says how it ended, not each second
+            ui.ctx().accesskit_node_builder(label.id, |n| {
+                n.set_live(egui::accesskit::Live::Polite);
+            });
+        }
     }
 
     // ---- the composer: references, the input (grows, then scrolls), then "+", model, effort and send
@@ -1895,13 +2163,19 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
                     },
                 )
                 .inner;
-            if std::mem::take(&mut p.to_input) {
+            if p.want_input && !egui::Popup::is_any_open(ui.ctx()) {
+                p.want_input = false;
                 r.request_focus();
-                let mut s = egui::TextEdit::load_state(ui.ctx(), r.id).unwrap_or_default();
-                let end = egui::text::CCursor::new(p.input.chars().count());
-                s.cursor
-                    .set_char_range(Some(egui::text::CCursorRange::one(end)));
-                s.store(ui.ctx(), r.id);
+                if std::mem::take(&mut p.to_end) {
+                    let mut s = egui::TextEdit::load_state(ui.ctx(), r.id).unwrap_or_default();
+                    let end = egui::text::CCursor::new(p.input.chars().count());
+                    s.cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                    s.store(ui.ctx(), r.id);
+                }
+            }
+            if std::mem::take(&mut p.leave_input) {
+                r.surrender_focus();
             }
             p.input_focused = r.has_focus();
             if r.has_focus()
@@ -1921,6 +2195,11 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
                 let gap = ui.spacing().item_spacing.x;
                 let room = (ui.available_width() - 30.0 - 3.0 * gap - 4.0).max(60.0);
                 let compact = room < 220.0;
+                let model_chars = match room {
+                    r if r < 200.0 => 10,
+                    _ if compact => 14,
+                    _ => 22,
+                };
                 let model_w = (room * 0.56).min(170.0);
                 let effort_w = (room - model_w - gap).clamp(40.0, 130.0);
                 let small = |s: &str| RichText::new(s).font(font(11.5)).color(t.text_dim);
@@ -1933,7 +2212,7 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
                     .map_or_else(|| "Default model".to_string(), |m| m.label.clone());
                 let mut pick_model = None;
                 egui::ComboBox::from_id_salt(("adzim-model", p.brain.clone()))
-                    .selected_text(small(&short(&cur_label, if compact { 10 } else { 22 })))
+                    .selected_text(small(&short(&cur_label, model_chars)))
                     .width(model_w)
                     .show_ui(ui, |ui| {
                         if ui
@@ -2043,6 +2322,7 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
     }
     if stop {
         p.flag("stop");
+        p.alerts.stop_pressed();
     }
     if want_pick {
         p.pick_files();
@@ -2101,63 +2381,103 @@ fn contents(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) -> bool {
 /// The login screen: Claude or ChatGPT is signed in to in the browser (the brain runs `claude auth login`
 /// or `codex login` with no window), and the panel follows it through `login.json`. The editor never sees a terminal.
 fn login_screen(ui: &mut egui::Ui, p: &mut Panel, t: &Tokens) {
-    let waiting = p.login_state == "waiting";
     let brain = p.login_for.clone();
     let (name, company) = login_names(&brain);
+    let line = |text: &str, size: f32, c: Color32| RichText::new(text).font(font(size)).color(c);
     ui.add_space((ui.available_height() * 0.12).min(48.0));
     ui.vertical_centered(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
         avatar(ui.painter(), r.center(), 28.0, t);
         ui.add_space(12.0);
-        ui.label(RichText::new(format!("Sign in to {name}")).font(font(16.0)).strong().color(t.text));
+        ui.label(line(&format!("Sign in to {name}"), 16.0, t.text).strong());
         ui.add_space(4.0);
-        ui.label(
-            RichText::new(format!("Works with your own {name} account.\nSign in once on this computer: it opens in your browser."))
-                .font(font(12.0))
-                .color(t.text_dim),
+        let once = format!(
+            "Works with your own {name} account.\nSign in once on this computer: it opens in your browser."
         );
+        ui.label(line(&once, 12.0, t.text_dim));
         ui.add_space(16.0);
-        if waiting {
-            ui.horizontal(|ui| {
-                let w = 18.0 + 8.0 + ui.painter().layout_no_wrap("Waiting for you in the browser…".into(), font(12.0), t.text).size().x;
-                ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                ui.add(egui::Spinner::new().size(18.0).color(t.accent));
-                ui.label(RichText::new("Waiting for you in the browser…").font(font(12.0)).color(t.text));
-            });
-            if !p.login_detail.is_empty() {
-                ui.add_space(2.0);
-                ui.label(RichText::new(&p.login_detail).font(font(11.0)).color(t.text_dim));
-            }
-            ui.add_space(12.0);
-            let again = egui::Button::new(RichText::new("Open the sign-in page again").font(font(12.0))).corner_radius(8.0).min_size(vec2(220.0, 30.0));
-            if ui.add_enabled(!p.login_url.is_empty(), again).on_hover_text("If the browser did not open, or you closed it").clicked() {
-                open_url(&p.login_url);
+        if p.login_state == "waiting" {
+            // what it waits for: Claude Code's install, the editor in the browser, or the brain's first answer
+            let what = match p.login_detail.as_str() {
+                "" => "Waiting for you in the browser…",
+                detail => detail,
+            };
+            ui.add(egui::Spinner::new().size(18.0).color(t.accent));
+            ui.add_space(4.0);
+            ui.label(line(what, 12.0, t.text));
+            ui.add_space(8.0);
+            match login_step(what) {
+                Step::Install => {
+                    let next = "This can take a few minutes. The sign-in page then opens by itself.";
+                    ui.label(line(next, 12.0, t.text_dim));
+                }
+                Step::Browser => {
+                    let again = egui::Button::new(line("Open the sign-in page again", 12.0, t.text))
+                        .corner_radius(8.0)
+                        .min_size(vec2(220.0, 30.0));
+                    let tip = "If the browser did not open, you closed it, or it shows a code to copy: starts the sign-in again";
+                    if ui.add(again).on_hover_text(tip).clicked() {
+                        p.start_login(&brain);
+                    }
+                }
+                Step::Check => {}
             }
             ui.add_space(4.0);
-            if ui.add(egui::Button::new(RichText::new("Cancel").font(font(12.0))).frame(false)).clicked() {
+            let cancel = egui::Button::new(line("Cancel", 12.0, t.text)).frame(false);
+            if ui.add(cancel).clicked() {
                 p.flag("login_cancel");
             }
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32(POLL_SECS));
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f32(POLL_SECS));
         } else {
-            let b = egui::Button::new(RichText::new(format!("Log in with {name}")).font(font(13.5)).strong().color(Color32::WHITE))
+            let label = line(&format!("Log in with {name}"), 13.5, Color32::WHITE).strong();
+            let b = egui::Button::new(label)
                 .fill(t.accent)
                 .corner_radius(10.0)
                 .min_size(vec2(220.0, 36.0));
-            if ui.add(b).on_hover_text(format!("Opens {name}'s sign-in page in your browser")).clicked() {
+            let tip = format!("Opens {name}'s sign-in page in your browser");
+            if ui.add(b).on_hover_text(tip).clicked() {
                 p.start_login(&brain);
             }
-            if !p.login_detail.is_empty() && p.login_state == "error" || p.login_detail.contains("Try again") {
+            if !p.login_detail.is_empty() {
                 ui.add_space(8.0);
-                ui.label(RichText::new(&p.login_detail).font(font(11.5)).color(Color32::from_rgb(0xff, 0x4d, 0x5e)));
+                let red = p.login_state == "error" || p.login_detail.to_lowercase().contains("try again");
+                let c = if red {
+                    Color32::from_rgb(0xff, 0x4d, 0x5e)
+                } else {
+                    t.text_dim
+                };
+                ui.label(line(&p.login_detail, 11.5, c));
             }
         }
         ui.add_space(18.0);
-        ui.label(
-            RichText::new(format!("Your password goes only to {company}'s own page.\nThe work done here counts toward your {name} plan."))
-                .font(font(10.5))
-                .color(t.text_faint),
+        let own = format!(
+            "Your password goes only to {company}'s own page.\nThe work done here counts toward your {name} plan."
         );
+        ui.label(line(&own, 10.5, t.text_faint));
     });
+}
+
+/// What a sign-in under way waits for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Step {
+    /// Claude Code's download, the first time on a computer.
+    Install,
+    /// The editor, in the browser.
+    Browser,
+    /// The brain's first answer, signed in.
+    Check,
+}
+
+/// The step a sign-in is at, from what the brain says of it (`agent_login.py`).
+fn login_step(detail: &str) -> Step {
+    if detail.starts_with("Installing") {
+        Step::Install
+    } else if detail.starts_with("Signed in") {
+        Step::Check
+    } else {
+        Step::Browser
+    }
 }
 
 fn window(ctx: &egui::Context, p: &mut Panel) {
@@ -2173,7 +2493,7 @@ fn window(ctx: &egui::Context, p: &mut Panel) {
         380.0_f32.min(screen.width() - 32.0),
         580.0_f32.min(screen.height() - 120.0).max(300.0),
     );
-    egui::Window::new("Agent")
+    let shown = egui::Window::new("Agent")
         .id(egui::Id::unique("adzim_panel"))
         .title_bar(false)
         .frame(frame)
@@ -2182,14 +2502,32 @@ fn window(ctx: &egui::Context, p: &mut Panel) {
         .collapsible(false)
         .pivot(Align2::RIGHT_BOTTOM)
         .default_pos(screen.right_bottom() - vec2(16.0, 80.0))
-        // never over the round A button, even at a position remembered from an older panel
+        // never over the robot button, even at a position remembered from an older panel
         .constrain_to(egui::Rect::from_min_max(
             screen.min,
-            screen.max - vec2(0.0, 64.0),
+            screen.max - vec2(0.0, ROBOT_H),
         ))
         .show(ctx, |ui| {
             close = contents(ui, p, &t);
         });
+    // A click in the panel is for the Agent: the chat box takes the keys again. One outside is for the app.
+    if let Some(area) = shown.map(|w| w.response.rect) {
+        let clicked = ctx.input(|i| {
+            i.pointer
+                .any_click()
+                .then(|| i.pointer.interact_pos())
+                .flatten()
+        });
+        if let Some(at) = clicked {
+            p.want_input = area.contains(at) && !ctx.text_edit_focused();
+        }
+    }
+    if !p.was_open {
+        p.want_input = true; // just opened: ready to type in
+    }
+    if p.want_input && !p.needs_login() && !egui::Popup::is_any_open(ctx) {
+        ctx.request_repaint();
+    }
     if close {
         p.open = false;
         p.menu_open = false;
@@ -2202,9 +2540,24 @@ fn window(ctx: &egui::Context, p: &mut Panel) {
 /// The window whose files, dragged in, were over the open panel in the last frame.
 static DROP_OVER: Mutex<Option<egui::ViewportId>> = Mutex::new(None);
 
+/// Esc in the chat box only leaves the chat box. egui drops the focus before the app looks at the key, so the app
+/// would take the same press for its own Esc (deselect, stop a tool): it is taken out of the window's raw input.
+/// [`take_drop`] calls this; an app that does not call that one calls this.
+pub fn take_escape(raw: &mut egui::RawInput) {
+    if raw.viewport_id != egui::ViewportId::ROOT {
+        return;
+    }
+    if let Ok(mut guard) = PANEL.lock()
+        && let Some(p) = guard.as_mut()
+    {
+        p.keep_escape(raw);
+    }
+}
+
 /// Files dropped on the open panel are its references only: taken out of the window's raw input before the editor
 /// would open them. Returns whether it took them.
 pub fn take_drop(raw: &mut egui::RawInput) -> bool {
+    take_escape(raw);
     if raw.dropped_files.is_empty()
         || DROP_OVER.lock().ok().and_then(|o| *o) != Some(raw.viewport_id)
     {
@@ -2245,7 +2598,8 @@ pub fn compose(app: &'static str, text: &str) {
         if !text.is_empty() {
             p.input = text.to_owned();
         }
-        p.to_input = true;
+        p.want_input = true;
+        p.to_end = true;
     }
 }
 
@@ -2256,8 +2610,15 @@ pub fn docked(ui: &mut egui::Ui, app: &'static str) -> bool {
     };
     let p = guard.get_or_insert_with(|| Panel::new(app));
     p.open = true;
+    p.was_open = true;
     p.poll(false);
+    p.drawn = Instant::now();
+    p.alert(in_front(ui.ctx()));
     p.ensure_brain();
+    let ctx = ui.ctx().clone();
+    if ctx.input(|i| i.pointer.any_pressed()) {
+        p.keys_at_press = p.input_focused;
+    }
     let t = Tokens::of(&ui.ctx().global_style().visuals);
     // in a child of its own, so what is said in the chat never widens the app's panel
     let room = ui.available_rect_before_wrap();
@@ -2268,6 +2629,7 @@ pub fn docked(ui: &mut egui::Ui, app: &'static str) -> bool {
     if close {
         hide(p);
     }
+    p.follow();
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_secs_f32(POLL_SECS));
     close
@@ -2283,13 +2645,21 @@ pub fn forget(app: &'static str) {
     }
 }
 
-/// The docked panel is not drawn in this frame: drops and keys are the app's again.
-pub fn undocked() {
+/// The docked panel is not drawn in this frame: drops and keys are the app's again. Work that goes on is still followed.
+pub fn undocked(ctx: &egui::Context) {
     if let Ok(mut guard) = PANEL.lock()
         && let Some(p) = guard.as_mut()
-        && p.open
     {
-        hide(p);
+        if p.open {
+            hide(p);
+        }
+        if p.alerts.running().is_some() {
+            p.poll(false);
+            p.drawn = Instant::now();
+            p.alert(in_front(ctx));
+            p.follow();
+            ctx.request_repaint_after(std::time::Duration::from_secs_f32(POLL_SECS));
+        }
     }
 }
 
@@ -2299,6 +2669,72 @@ fn hide(p: &mut Panel) {
     p.input_focused = false;
     if let Ok(mut over) = DROP_OVER.lock() {
         *over = None;
+    }
+}
+
+/// AudioAI is recording (its record transport runs, count-in included).
+static RECORDING: AtomicBool = AtomicBool::new(false);
+
+/// AudioAI tells the panel whether it is recording: no alert plays a sound meanwhile. Cheap to call at every frame.
+///
+/// The other apps on this computer would be heard in the recording too, so it also leaves a note for their
+/// `agent_alert.py`: `recording` in the suite's shared folder, holding this app's process id.
+pub fn set_recording(on: bool) {
+    if RECORDING.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    if let Some(note) = shared_dir().map(|d| d.join("recording")) {
+        if on {
+            let _ = note.parent().map(std::fs::create_dir_all);
+            let _ = std::fs::write(note, std::process::id().to_string());
+        } else {
+            let _ = std::fs::remove_file(note);
+        }
+    }
+}
+
+/// What the suite's apps share on this computer.
+fn shared_dir() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+    } else {
+        PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support")
+    };
+    Some(base.join("AI Suite Data")).filter(|d| d.is_absolute())
+}
+
+/// Whether one of the app's windows has the keyboard and is not minimised. Without word of any window (a test), the
+/// input's own focus.
+fn in_front(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        let windows = i.raw.viewports.values();
+        let known: Vec<bool> = windows
+            .filter_map(|v| Some(v.focused? && v.minimized != Some(true)))
+            .collect();
+        if known.is_empty() {
+            i.raw.focused
+        } else {
+            known.contains(&true)
+        }
+    })
+}
+
+/// Follows the Agent while the app's window is minimised or covered: the interface is not drawn then, so nothing else
+/// would see it finish. Ends with the run.
+fn watch() {
+    loop {
+        std::thread::sleep(Duration::from_secs_f32(POLL_SECS));
+        let Ok(mut guard) = PANEL.lock() else { return };
+        let Some(p) = guard.as_mut() else { return };
+        if p.drawn.elapsed() >= HIDDEN {
+            p.ensure_brain();
+            p.poll(true);
+            p.alert(false);
+        }
+        if p.alerts.running().is_none() {
+            p.watched = false;
+            return;
+        }
     }
 }
 
@@ -2315,8 +2751,24 @@ pub fn show(ctx: &egui::Context, app: &'static str) {
         p.open = !p.open;
     }
     p.poll(false);
-    if p.open {
+    p.drawn = Instant::now();
+    p.alert(in_front(ctx));
+    if p.open || p.alerts.running().is_some() {
         p.ensure_brain();
+    }
+    draw(ctx, p);
+    p.follow();
+    if p.open || p.working() {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(POLL_SECS));
+    }
+}
+
+/// The panel, when open, and the robot button.
+fn draw(ctx: &egui::Context, p: &mut Panel) {
+    if ctx.input(|i| i.pointer.any_pressed()) {
+        p.keys_at_press = p.open && p.input_focused; // before the chat box sees the press
+    }
+    if p.open {
         window(ctx, p);
     } else {
         ctx.data_mut(|d| d.remove::<egui::Rect>(egui::Id::unique("agent-panel-drop-rect")));
@@ -2324,32 +2776,57 @@ pub fn show(ctx: &egui::Context, app: &'static str) {
             *over = None;
         }
     }
-    let busy = p.busy || !p.pending.is_empty();
+    p.was_open = p.open;
+    robot_button(ctx, p);
+}
+
+/// The robot that opens and closes the panel, and on its edge the sound switch.
+fn robot_button(ctx: &egui::Context, p: &mut Panel) {
     let t = Tokens::of(&ctx.global_style().visuals);
-    egui::Area::new(egui::Id::unique("adzim_button"))
-        .anchor(Align2::RIGHT_BOTTOM, vec2(-14.0, -34.0))
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
-            let fill = if resp.hovered() {
-                t.accent_hover
-            } else {
-                t.accent
-            };
-            robot(ui.painter(), rect.center(), 16.0, fill);
-            if busy {
-                ui.painter().circle_filled(
-                    rect.right_top() + vec2(-4.0, 4.0),
-                    4.5,
-                    Color32::from_rgb(0xff, 0xb0, 0x20),
-                );
-            }
-            if resp.on_hover_text(format!("Agent ({SHORTCUT})")).clicked() {
-                p.open = !p.open;
-            }
-        });
-    if p.open || busy {
-        ctx.request_repaint_after(std::time::Duration::from_secs_f32(POLL_SECS));
+    // each in an area of its own size, so what lies between them stays the app's
+    let area = |id: &'static str, middle: Vec2, size: f32| {
+        egui::Area::new(egui::Id::unique(id))
+            .anchor(Align2::RIGHT_BOTTOM, middle + Vec2::splat(size / 2.0))
+            .order(egui::Order::Foreground)
+    };
+    let robot_area = area("adzim_button", ROBOT_AT, ROBOT).show(ctx, |ui| {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(ROBOT), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Agent"));
+        let fill = if resp.hovered() {
+            t.accent_hover
+        } else {
+            t.accent
+        };
+        robot(ui.painter(), rect.center(), ROBOT / 2.0, fill);
+        if p.working() {
+            ui.painter().circle_filled(
+                rect.right_top() + vec2(-4.0, 4.0),
+                4.5,
+                Color32::from_rgb(0xff, 0xb0, 0x20),
+            );
+        }
+        if resp.has_focus() {
+            ui.painter()
+                .circle_stroke(rect.center(), ROBOT / 2.0 + 1.0, Stroke::new(2.0, t.text));
+        }
+        if resp.on_hover_text(format!("Agent ({SHORTCUT})")).clicked() {
+            p.open = !p.open;
+        }
+    });
+    let on = p.alerts.sound_on;
+    let sound_area = area("adzim_sound", ROBOT_AT + SOUND_AT, SOUND_HIT)
+        .show(ctx, |ui| sound_switch(ui, on, &t));
+    // above the robot, also once that was clicked
+    ctx.set_sublayer(robot_area.response.layer_id, sound_area.response.layer_id);
+    let sound = sound_area.inner;
+    if sound.clicked() {
+        p.alerts.set_sound(!on);
+        ctx.request_repaint();
+    }
+    if sound.clicked_by(egui::PointerButton::Primary) {
+        // the keys stay whose they were: the chat box's, or the app's
+        sound.surrender_focus();
+        p.want_input = p.open && p.keys_at_press;
     }
 }
 
@@ -2366,6 +2843,184 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    /// One frame of the panel over an app, with `events`.
+    fn frame(ctx: &egui::Context, p: &mut Panel, events: Vec<egui::Event>) {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(1200.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        p.keep_escape(&mut raw);
+        let mut out = ctx.run_ui(raw, |ui| {
+            let escape = ui.input(|i| i.key_pressed(Key::Escape));
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique("app-escape"), escape));
+            draw(ui.ctx(), p);
+        });
+        out.textures_delta.clear(); // nothing is painted here
+    }
+
+    fn click(ctx: &egui::Context, p: &mut Panel, pos: egui::Pos2) {
+        frame(ctx, p, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Primary;
+            frame(
+                ctx,
+                p,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        for _ in 0..3 {
+            frame(ctx, p, Vec::new());
+        }
+    }
+
+    /// What is typed after opening the panel, or after a click in it, is a message, not the app's shortcuts.
+    #[test]
+    fn the_chat_box_has_the_keys_once_the_panel_is_open_or_clicked() {
+        let ctx = egui::Context::default();
+        let mut p = Panel::new_in("Test", folder("typing"));
+        p.open = true;
+        for _ in 0..4 {
+            frame(&ctx, &mut p, Vec::new());
+        }
+        assert!(p.input_focused && ctx.text_edit_focused(), "opened");
+        frame(&ctx, &mut p, vec![egui::Event::Text("hai".into())]);
+        assert_eq!(p.input, "hai");
+        // outside: the app has the keys
+        click(&ctx, &mut p, egui::pos2(100.0, 100.0));
+        assert!(!p.input_focused && !ctx.text_edit_focused(), "outside");
+        // the conversation, above the chat box
+        let area = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("adzim_panel")))
+            .expect("the panel");
+        click(&ctx, &mut p, area.center());
+        assert!(p.input_focused && ctx.text_edit_focused(), "clicked");
+        // Esc leaves the box and is not the app's; the next one is
+        let app_got = || ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("app-escape")));
+        let escape = || {
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        frame(&ctx, &mut p, escape());
+        assert_eq!((app_got(), p.input_focused), (Some(false), false));
+        frame(&ctx, &mut p, escape());
+        assert_eq!(app_got(), Some(true));
+    }
+
+    /// The sound switch on the robot does not open or close the panel, keeps its choice, and leaves the keys whose they
+    /// were. The rest of the robot opens and closes the panel.
+    #[test]
+    fn the_robot_opens_the_panel_and_its_edge_switches_the_sound() {
+        let ctx = egui::Context::default();
+        let dir = folder("robot");
+        let mut p = Panel::new_in("Test", dir.clone());
+        for _ in 0..3 {
+            frame(&ctx, &mut p, Vec::new());
+        }
+        let screen = ctx.content_rect();
+        let area = |id| ctx.memory(|m| m.area_rect(egui::Id::unique(id)));
+        let robot = area("adzim_button").expect("the robot");
+        let sound = area("adzim_sound").expect("its sound switch");
+        assert!(sound.width() >= 20.0 && sound.height() >= 20.0 && screen.contains_rect(sound));
+        let heard = |p: &Panel| (p.alerts.sound_on, alert::Alerts::load(&dir).sound_on);
+        // closed, then open and typed in, then open with the keys left to the app
+        for (open, keys) in [(false, false), (true, true), (true, false)] {
+            for on in [false, true] {
+                click(&ctx, &mut p, sound.center());
+                assert_eq!((heard(&p), p.open), ((on, on), open));
+                assert_eq!((p.input_focused, ctx.text_edit_focused()), (keys, keys));
+                assert_eq!(ctx.memory(|m| m.focused()).is_some(), keys, "the switch");
+            }
+            if !open {
+                click(&ctx, &mut p, robot.center());
+                assert!(p.open && p.input_focused);
+            } else if keys {
+                click(&ctx, &mut p, egui::pos2(100.0, 100.0));
+            }
+        }
+        let panel = area("adzim_panel").expect("the panel");
+        assert!(!panel.intersects(sound) && !panel.intersects(robot));
+        // the robot's far corner, after the switch was drawn over the near one
+        click(&ctx, &mut p, robot.right_bottom() - vec2(6.0, 6.0));
+        assert!(!p.open && p.alerts.sound_on);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tab reaches the switch, and Space then works it without taking the keys away from it.
+    #[test]
+    fn the_sound_switch_works_with_the_keyboard() {
+        let ctx = egui::Context::default();
+        let dir = folder("robot-keys");
+        let mut p = Panel::new_in("Test", dir.clone());
+        frame(&ctx, &mut p, Vec::new());
+        let press = |p: &mut Panel, key: Key| {
+            for pressed in [true, false] {
+                let event = egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                };
+                frame(&ctx, p, vec![event]);
+            }
+        };
+        press(&mut p, Key::Tab); // the robot
+        press(&mut p, Key::Tab);
+        for on in [false, true] {
+            press(&mut p, Key::Space);
+            assert_eq!((p.alerts.sound_on, p.open), (on, false));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sign-in's page is only ever opened by the brain: the panel asks it to start over, never opens an address.
+    #[test]
+    fn a_waiting_sign_in_can_be_started_over_but_not_an_install() {
+        for (detail, step) in [
+            ("Opening the sign-in page in your browser…", Step::Browser),
+            (
+                "Press Authorize in your browser. This signs in by itself.",
+                Step::Browser,
+            ),
+            (
+                "Installing Claude Code (about 330 MB, the first time only)…",
+                Step::Install,
+            ),
+            ("Signed in. Checking that Claude answers…", Step::Check),
+        ] {
+            assert_eq!(login_step(detail), step);
+        }
+    }
+
+    #[test]
+    fn an_apps_own_tools_win_over_the_shared_ones() {
+        let suite = folder("tools");
+        let app = suite.join("App");
+        let _ = std::fs::create_dir_all(app.join("tools"));
+        assert_eq!(
+            tools_dir(&app),
+            suite.join("tools"),
+            "a tools folder without uv.exe is not one"
+        );
+        let _ = std::fs::write(app.join("tools").join("uv.exe"), "");
+        assert_eq!(tools_dir(&app), app.join("tools"));
+        let _ = std::fs::remove_dir_all(&suite);
     }
 
     #[test]
@@ -2405,6 +3060,82 @@ mod tests {
             "the brain's progress line is what the panel shows"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The run is timed from the message to its end; the watcher sees that end with the window minimised.
+    #[test]
+    fn a_run_is_timed_and_its_end_is_seen_while_the_window_is_hidden() {
+        let dir = folder("timer");
+        let mut p = Panel::new_in("WordAI", dir.clone());
+        p.alert(true);
+        p.input = "make a table".into();
+        p.send();
+        assert!(p.alerts.running().is_some());
+        p.broken = false; // the test has no brain to start
+        let id = p.pending[0].0.clone();
+        let state = |busy: bool, outcome: Value| {
+            let lines = json!([{"who": "me", "text": "make a table", "id": id}]);
+            let v = json!({"lines": lines, "busy": busy, "status": "", "outcome": outcome});
+            let _ = write_atomic(&dir.join("state.json"), &v.to_string());
+        };
+        state(true, Value::Null);
+        p.poll(true);
+        p.alert(true);
+        assert!(p.alerts.running().is_some() && p.alerts.last().is_none());
+        std::thread::sleep(Duration::from_millis(50)); // another time on the file
+        state(false, json!({"id": 1, "kind": "question", "secs": 2}));
+        p.started = Some(Instant::now()); // as if a brain had just been started
+        p.drawn = Instant::now()
+            .checked_sub(HIDDEN)
+            .unwrap_or_else(Instant::now);
+        if let Ok(mut panel) = PANEL.lock() {
+            *panel = Some(p);
+        }
+        watch();
+        let p = PANEL.lock().ok().and_then(|mut panel| panel.take());
+        let end = p.and_then(|p| p.alerts.last()).map(|(kind, _)| kind);
+        assert_eq!(end, Some(alert::Outcome::Question));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A brain that dies at work ends the run as failed; a message it had not taken waits for the next brain.
+    #[test]
+    fn a_brain_that_dies_at_work_has_failed() {
+        for waiting in [false, true] {
+            let dir = folder(&format!("dies{waiting}"));
+            let mut p = Panel::new_in("WordAI", dir.clone());
+            p.alert(true);
+            p.alerts.sent();
+            p.busy = true;
+            p.alert(true);
+            if waiting {
+                p.pending.push(("m2".into(), "and this".into(), Vec::new()));
+            }
+            let program = if cfg!(windows) { "hostname" } else { "true" };
+            let mut brain = std::process::Command::new(program);
+            let mut child = no_window(&mut brain)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("a program that ends at once");
+            let _ = child.wait();
+            p.child = Some(child);
+            p.started = Some(Instant::now()); // the next brain is not started yet
+            p.ensure_brain();
+            p.alert(true);
+            let end = p.alerts.last().map(|(kind, _)| kind);
+            assert_eq!(end, (!waiting).then_some(alert::Outcome::Failed));
+            assert_eq!(p.alerts.running().is_some(), waiting);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn the_brains_minutes_give_way_to_the_timer() {
+        for time in ["40 s", "2 min", "1 h 05 min"] {
+            let line = format!("Editing (Claude) · {time} · 5 steps done");
+            assert_eq!(without_time(&line), "Editing (Claude) · 5 steps done");
+        }
+        assert_eq!(without_time("Thinking (Claude)"), "Thinking (Claude)");
     }
 
     #[test]

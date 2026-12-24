@@ -7,8 +7,10 @@ fails part way (a lost connection). Its session id is kept the moment the brain 
 done and the brain's last words go to ADZIM_DIR/unfinished.json, which outlives the app closing. The next message that
 asks to go on ("continue", "teruskan", "try again"...) resumes that session with a prompt that says what was done.
 
+It also says how an answer ended (`Outcomes`), for the panel's timer, sound and notification.
+
 Each brain copies this file beside itself (the app's build does it) and imports it."""
-import json, os, re, threading, time
+import json, os, re, threading, time, unicodedata
 from pathlib import Path
 
 LIMIT = 5 * 60 * 60          # one message at most this long (5 hours); "continue" gives the job another 5 hours
@@ -26,6 +28,16 @@ REASONS = {
 GO_ON = ("continue", "carry on", "go on", "keep going", "resume", "retry", "try again", "finish it", "finish the job",
          "teruskan", "terus", "sambung", "sambungkan", "cuba lagi", "lanjut", "lanjutkan", "siapkan", "habiskan")
 GO_ON_MAX = 60               # characters: a longer message is a new request
+
+
+def put(tmp, path):
+    """`tmp` in place of `path`, in one step. Windows refuses while another program (the panel, a virus scanner) reads
+    the old file, for moments: that must not end the brain"""
+    for again in range(40):
+        try: os.replace(tmp, path); return
+        except PermissionError:
+            if again == 39: raise
+            time.sleep(0.025)
 
 
 def elapsed(secs):
@@ -197,9 +209,70 @@ class Unfinished:
         rec = job.record()
         tmp = Path(str(self.path) + ".tmp")
         tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.path)
+        put(tmp, self.path)
         return rec
 
     def drop(self):
         try: self.path.unlink()
         except OSError: pass
+
+
+# ---------------------------------------------------------------- how an answer ended
+QUESTION = "?？؟⁇⁈⁉‽⸮﹖︖፧꘏❓❔\u037e"        # the scripts' question marks (U+037E: the Greek one, which looks like ";")
+
+
+def asks(text):
+    """whether an answer ends by asking the editor something: its last paragraph ends with a question mark, whatever
+    emoji, quotes, markdown or closing brackets follow it"""
+    t = re.sub(r"(\s*\n[ \t]*[-*_=]{3,}[ \t]*)+\s*$", "", str(text or ""))     # a rule drawn under it
+    while t and t[-1] not in QUESTION and (t[-1].isspace() or t[-1] in "\"'*_~#" or
+                                           unicodedata.category(t[-1]) in ("So", "Sk", "Mn", "Me", "Cf", "Cc", "Pe", "Pf", "Pi")):
+        t = t[:-1]
+    if t.endswith(";"):                        # typed for the Greek question mark, in a Greek sentence
+        word = re.search(r"(\w)\W*$", t)
+        return bool(word) and "GREEK" in unicodedata.name(word.group(1), "")
+    return t.rstrip("!！")[-1:] in tuple(QUESTION)
+
+
+class Outcomes:
+    """what the panel is told when an answer ends: {"id", "kind": done|failed|question|stopped, "secs"}. ADZIM_DIR/
+    outcome.json keeps the last id, so that it grows across restarts, and the answer being made (with the app's pid
+    `app`): a brain that crashed in the middle finds it when the same app starts it again."""
+
+    def __init__(self, folder, app=0):
+        self.path, self.app = Path(folder) / "outcome.json", app
+
+    def read(self):
+        try: v = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError): v = {}
+        return v if isinstance(v, dict) else {}
+
+    def write(self, v):
+        try:
+            tmp = Path(str(self.path) + ".tmp"); tmp.write_text(json.dumps(v), encoding="utf-8"); put(tmp, self.path)
+        except OSError: pass                   # the answer matters more than its sound
+
+    def begin(self):
+        self.write({**self.read(), "app": self.app, "since": time.time()})
+
+    def end(self, kind, secs):
+        last = self.read().get("id")
+        n = max(last + 1 if type(last) is int else 0, int(time.time()))      # also when the file was lost
+        self.write({"id": n})
+        return {"id": n, "kind": kind, "secs": round(max(0.0, secs), 1)}
+
+    def crashed(self):
+        """at a brain's start: the outcome of the answer the one before it left unfinished in this same app, or None"""
+        v = self.read()
+        if type(v.get("since")) not in (int, float): return None
+        if self.app and v.get("app") == self.app: return self.end("failed", time.time() - v["since"])
+        self.forget(); return None
+
+    def forget(self):
+        """the answer being made ends with the app: nobody is told"""
+        v = self.read(); self.write({"id": v["id"]} if type(v.get("id")) is int else {})
+
+
+def outcome_of(cut):
+    """a cut-off job's kind: the editor's own Stop, or a failure"""
+    return "stopped" if cut == "stopped" else "failed"
