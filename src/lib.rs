@@ -183,13 +183,8 @@ fn resource(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let res = dir.parent().map(|c| c.join("Resources"));
-    // "agent" in ScriptAI
-    let places = ["adzim", "agent"].into_iter();
-    places
-        .flat_map(|f| {
-            std::iter::once(dir.join(f).join(name))
-                .chain(res.as_ref().map(|r| r.join(f).join(name)))
-        })
+    std::iter::once(dir.join("adzim").join(name))
+        .chain(res.map(|r| r.join("adzim").join(name)))
         .find(|f| f.is_file())
 }
 
