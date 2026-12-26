@@ -1,6 +1,6 @@
 asset:        failed.wav
-title:        The Agent's "failed" sound: two low, soft notes going down: something went wrong
+title:        The Agent's "failed" sound: two soft tings going down: something went wrong
 author:       Adzim (AI Suite), made with Claude Code
 source:       Original work: computed by tools/make_sounds.py in this repository; no recording or sample was used
 license:      MIT OR Apache-2.0
-added:        2026-12-23
+added:        2026-12-26

@@ -7,23 +7,26 @@ import math, struct, wave
 from pathlib import Path
 
 RATE = 44100
-PEAK = 0.22      # of full scale: quiet, and far from clipping
+PEAK = 0.18      # of full scale: soft, and far from clipping
 OUT = Path(__file__).resolve().parent.parent / "brain" / "sounds"
 
-# each note: when it starts (s), how high it is (Hz), how long it rings (s), how loud it is beside the others
+# each note: when it starts (s), how high it is (Hz), how long it rings (s), how loud it is beside the others.
+# Soft, glassy "ting"s: high, nearly pure notes with a quick start and a long, quiet ring.
 SOUNDS = {
-    "done": ("two bell notes going up: the work is finished", 0.75, [(0.00, 659.26, 0.30, 0.8), (0.13, 987.77, 0.55, 1.0)]),
-    "failed": ("two low, soft notes going down: something went wrong", 0.80, [(0.00, 311.13, 0.30, 1.0), (0.18, 233.08, 0.55, 1.0)]),
-    "question": ("three light notes, the last one left hanging: the Agent asks something", 0.80,
-                 [(0.00, 587.33, 0.20, 0.8), (0.11, 587.33, 0.20, 0.7), (0.24, 880.00, 0.50, 1.0)]),
+    "done": ("a soft high ting with a lighter one above it: the work is finished", 1.10,
+             [(0.00, 1318.51, 0.90, 1.0), (0.09, 1975.53, 0.80, 0.45)]),
+    "failed": ("two soft tings going down: something went wrong", 1.10,
+               [(0.00, 783.99, 0.70, 1.0), (0.16, 587.33, 0.85, 0.9)]),
+    "question": ("two light, equal tings: the Agent asks something", 1.00,
+                 [(0.00, 1174.66, 0.55, 0.9), (0.14, 1174.66, 0.80, 0.8)]),
 }
-PARTIALS = [(1, 1.0, 1.0), (2, 0.28, 0.6), (3, 0.10, 0.4)]   # the multiple, its level, how long it rings beside the first
+PARTIALS = [(1, 1.0, 1.0), (2, 0.10, 0.5), (3, 0.03, 0.3)]   # the multiple, its level, how long it rings beside the first
 
 
 def note(t, hz, ring):
     """one note `t` seconds after it starts"""
     if t < 0: return 0.0
-    start = 0.5 - 0.5 * math.cos(math.pi * min(t / 0.012, 1.0))   # no click
+    start = 0.5 - 0.5 * math.cos(math.pi * min(t / 0.004, 1.0))   # no click
     return start * sum(level * math.exp(-5.0 * t / (ring * life)) * math.sin(2 * math.pi * hz * k * t) for k, level, life in PARTIALS)
 
 
@@ -49,7 +52,7 @@ def main():
             "author:       Adzim (AI Suite), made with Claude Code\n"
             "source:       Original work: computed by tools/make_sounds.py in this repository; no recording or sample was used\n"
             "license:      MIT OR Apache-2.0\n"
-            "added:        2026-12-23\n", encoding="utf-8", newline="\n")
+            "added:        2026-12-26\n", encoding="utf-8", newline="\n")
         print(name, len(pcm) / RATE, "s")
 
 

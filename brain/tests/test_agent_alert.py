@@ -83,7 +83,7 @@ class Sounds(unittest.TestCase):
             with wave.open(str(f)) as w:
                 self.assertEqual((w.getframerate(), w.getsampwidth(), w.getcomptype()), (44100, 2, "NONE"))
                 pcm = array("h", w.readframes(w.getnframes()))
-                self.assertLess(w.getnframes() / w.getframerate(), 1.0)
+                self.assertLess(w.getnframes() / w.getframerate(), 1.2)   # a soft ting rings a little past a second
             top = max(abs(v) for v in pcm)
             self.assertTrue(1000 < top < 32767 // 2, f"{kind}: heard, quiet and not clipped ({top})")
             self.assertTrue(abs(pcm[0]) < 50 and abs(pcm[-1]) < 50, f"{kind}: no click at its ends")

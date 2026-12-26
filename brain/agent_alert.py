@@ -82,8 +82,16 @@ def recording():
     except Exception: return False
 
 
+def sound_file(kind):
+    """the suite's shared sound (AI Suite Data/agent/sounds, put there by tools/install_shared.sh: one change for every
+    app), else this app's own"""
+    base = shared_dir()
+    shared = base / "agent" / "sounds" / f"{kind}.wav" if base else None
+    return shared if shared and shared.is_file() else HERE / "sounds" / f"{kind}.wav"
+
+
 def play(kind):
-    f = HERE / "sounds" / f"{kind}.wav"
+    f = sound_file(kind)
     if not f.is_file(): raise FileNotFoundError(f)
     if WIN:
         import winsound
